@@ -1,4 +1,4 @@
-"""Tests for persistent send & delivery history logs (KPF 42)."""
+"""Tests for persistent send & delivery history logs (KPF 43)."""
 
 from __future__ import annotations
 
