@@ -224,3 +224,4 @@ Notes on reading it:
 | 2026-11-26 | 9102d15 | panel-playwright | success | 199 passed | — | CI |
 | 2026-11-26 | 9102d15 | backend-pytest | success | 671 passed, 2 warnings in 389.97s (0:06:29) | 66% | CI |
 | 2026-12-14 | 1caa955 | panel-playwright | success | 203 passed | — | CI |
+| 2026-12-14 | 1caa955 | backend-pytest | success | 709 passed, 2 warnings in 119.81s (0:01:59) | 67% | CI |
