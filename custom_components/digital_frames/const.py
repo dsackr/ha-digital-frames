@@ -74,6 +74,7 @@ CONF_WIDTH = "width"
 CONF_HEIGHT = "height"
 CONF_DEVICE_KEY = "device_key"  # persistent Fraimic device identifier
 CONF_MAC = "mac_address"         # WiFi MAC (normalised, no colons)
+CONF_DEVICE_ROTATION = "device_rotation"  # firmware-owned mounting rotation (0/90/180/270 CCW)
 CONF_MODE = "mode"
 CONF_SIZE = "size"                # diagonal panel size label, e.g. "13.3"
 CONF_DRIVER = "driver"            # FramePort driver id (see DRIVER_*)

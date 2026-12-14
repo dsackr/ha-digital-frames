@@ -16,6 +16,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
     CONF_DEVICE_KEY,
+    CONF_DEVICE_ROTATION,
     CONF_DRIVER,
     CONF_FAST_POLL_WHEN_QUEUED,
     CONF_FRAME_ALWAYS_ON,
@@ -67,6 +68,8 @@ from .helpers import (
     default_rotate_landscape_180,
     detect_frame_type_from_info,
     device_key_from_info,
+    device_rotation_for_entry,
+    device_rotation_from_info,
     dimensions_from_info,
     get_local_ip,
     mac_from_info,
@@ -657,17 +660,22 @@ class DigitalFramesConfigFlow(ConfigFlow, domain=DOMAIN):
                 updates={CONF_HOST: self._selected_host}
             )
 
+            entry_data: dict[str, Any] = {
+                CONF_HOST: self._selected_host,
+                CONF_NAME: name,
+                CONF_WIDTH: width,
+                CONF_HEIGHT: height,
+                CONF_SIZE: size,
+                CONF_DEVICE_KEY: key or "",
+                CONF_MAC: mac,
+            }
+            dev_rot = device_rotation_from_info(self._selected_info)
+            if dev_rot is not None:
+                entry_data[CONF_DEVICE_ROTATION] = dev_rot
+
             return self.async_create_entry(
                 title=name,
-                data={
-                    CONF_HOST: self._selected_host,
-                    CONF_NAME: name,
-                    CONF_WIDTH: width,
-                    CONF_HEIGHT: height,
-                    CONF_SIZE: size,
-                    CONF_DEVICE_KEY: key or "",
-                    CONF_MAC: mac,
-                },
+                data=entry_data,
             )
 
         schema_fields: dict[Any, Any] = {vol.Required(CONF_NAME): str}
@@ -944,19 +952,31 @@ class DigitalFramesOptionsFlow(OptionsFlow):
                     schema_dict[
                         vol.Optional(CONF_RESOLUTION, default=current_size)
                     ] = vol.In(swap_options)
-            schema_dict[
-                vol.Optional(CONF_ROTATION_EDGE, default=current_edge)
-            ] = vol.In(edge_options)
-            schema_dict[
-                vol.Optional(
-                    CONF_ROTATE_PORTRAIT_180, default=current_rotate_portrait
+            # Hide HA-only rotation/flip overrides when the frame firmware
+            # owns mounting rotation (display.rotation_deg in /api/info).
+            coord = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+            live_data = getattr(coord, "data", None) if coord is not None else None
+            has_firmware_rotation = (
+                device_rotation_for_entry(
+                    self.config_entry,
+                    live_data=live_data if isinstance(live_data, dict) else None,
                 )
-            ] = bool
-            schema_dict[
-                vol.Optional(
-                    CONF_ROTATE_LANDSCAPE_180, default=current_rotate_landscape
-                )
-            ] = bool
+                is not None
+            )
+            if not has_firmware_rotation:
+                schema_dict[
+                    vol.Optional(CONF_ROTATION_EDGE, default=current_edge)
+                ] = vol.In(edge_options)
+                schema_dict[
+                    vol.Optional(
+                        CONF_ROTATE_PORTRAIT_180, default=current_rotate_portrait
+                    )
+                ] = bool
+                schema_dict[
+                    vol.Optional(
+                        CONF_ROTATE_LANDSCAPE_180, default=current_rotate_landscape
+                    )
+                ] = bool
             if not is_samsung:
                 schema_dict[
                     vol.Optional(

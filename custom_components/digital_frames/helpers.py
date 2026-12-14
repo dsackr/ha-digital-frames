@@ -15,6 +15,7 @@ import aiohttp
 from .const import (
     API_INFO,
     CONF_DEVICE_KEY,
+    CONF_DEVICE_ROTATION,
     CONF_DRIVER,
     CONF_HEIGHT,
     CONF_HOST,
@@ -131,16 +132,72 @@ def default_rotate_landscape_180(entry: "ConfigEntry") -> bool:
     return entry.data.get(CONF_SIZE) in _LANDSCAPE_FLIP_DEFAULT_SIZES
 
 
+VALID_DEVICE_ROTATIONS = frozenset({0, 90, 180, 270})
+
+
+def device_rotation_from_info(info: dict[str, Any] | None) -> int | None:
+    """Extract firmware-owned mounting rotation (0/90/180/270 CCW) from /api/info.
+
+    Returns None when the firmware does not report ``display.rotation_deg``
+    (e.g. official Fraimic firmware or older clone builds).
+    """
+    if not isinstance(info, dict):
+        return None
+    display = info.get("display")
+    if not isinstance(display, dict):
+        return None
+    rot = display.get("rotation_deg")
+    if isinstance(rot, bool):
+        return None
+    if isinstance(rot, int) and rot in VALID_DEVICE_ROTATIONS:
+        return rot
+    return None
+
+
+def physical_orientation_for_rotation(
+    native_w: int, native_h: int, rotation_deg: int
+) -> str:
+    """Return 'portrait' or 'landscape' for a panel mounted at *rotation_deg*."""
+    native_portrait = native_h >= native_w
+    quarter_turn = rotation_deg in (90, 270)
+    is_portrait = (not native_portrait) if quarter_turn else native_portrait
+    return ORIENTATION_PORTRAIT if is_portrait else ORIENTATION_LANDSCAPE
+
+
+def device_rotation_for_entry(
+    entry: "ConfigEntry",
+    *,
+    live_data: dict[str, Any] | None = None,
+) -> int | None:
+    """Return firmware-owned mounting rotation (0/90/180/270) if reported."""
+    if isinstance(live_data, dict):
+        live_rot = live_data.get("device_rotation")
+        if not isinstance(live_rot, bool) and isinstance(live_rot, int) and live_rot in VALID_DEVICE_ROTATIONS:
+            return live_rot
+        parsed = device_rotation_from_info(live_data)
+        if parsed is not None:
+            return parsed
+    stored = entry.data.get(CONF_DEVICE_ROTATION)
+    if not isinstance(stored, bool) and isinstance(stored, int) and stored in VALID_DEVICE_ROTATIONS:
+        return stored
+    return None
+
+
 def render_spec_for_entry(
     entry: "ConfigEntry",
     *,
     orientation: str | None = None,
+    device_rotation: int | None = None,
 ) -> RenderSpec:
     """Resolve a frame config entry to its RenderSpec.
 
     entry.data's width/height always hold the panel's native (frame-reported)
-    dimensions. The orientation lock and 180-degree flips live in
-    entry.options and are applied here, at render time.
+    dimensions. When the frame firmware reports ``display.rotation_deg``
+    (stored in ``entry.data[CONF_DEVICE_ROTATION]`` or passed via
+    *device_rotation*), firmware owns the physical mounting rotation
+    (0/90/180/270 CCW) and HA-only flip/edge options are ignored. Otherwise
+    the orientation lock and 180-degree flips live in entry.options and are
+    applied here, at render time.
 
     *orientation* overrides entry.options when provided (e.g. live Meural
     gsensor). Use :func:`render_spec_for_hass_entry` when *hass* is available.
@@ -159,9 +216,34 @@ def render_spec_for_entry(
         DRIVER_ROKU,
     )
 
+    locked = orientation in (ORIENTATION_PORTRAIT, ORIENTATION_LANDSCAPE)
+
+    # Firmware-owned physical mounting rotation (spectra-frames / DAS2).
+    dev_rot = (
+        device_rotation
+        if (
+            not isinstance(device_rotation, bool)
+            and isinstance(device_rotation, int)
+            and device_rotation in VALID_DEVICE_ROTATIONS
+        )
+        else device_rotation_for_entry(entry)
+    )
+    if dev_rot is not None and not hang_sized:
+        phys_w, phys_h = (
+            (native_h, native_w) if dev_rot in (90, 270) else (native_w, native_h)
+        )
+        eff_w, eff_h = phys_w, phys_h
+        rotation = dev_rot
+        if locked:
+            want_portrait = orientation == ORIENTATION_PORTRAIT
+            phys_portrait = phys_h >= phys_w
+            if want_portrait != phys_portrait:
+                eff_w, eff_h = phys_h, phys_w
+                rotation = (dev_rot + 90) % 360
+        return RenderSpec(width=eff_w, height=eff_h, rotation=rotation, locked=locked)
+
     eff_w, eff_h = native_w, native_h
     rotation = 0
-    locked = orientation in (ORIENTATION_PORTRAIT, ORIENTATION_LANDSCAPE)
 
     if locked:
         want_portrait = orientation == ORIENTATION_PORTRAIT
@@ -191,9 +273,16 @@ def render_spec_for_entry(
 def render_spec_for_hass_entry(
     hass: "HomeAssistant", entry: "ConfigEntry"
 ) -> RenderSpec:
-    """RenderSpec using live Meural gsensor when follow-device is on."""
+    """RenderSpec using live coordinator telemetry (gsensor / firmware rotation)."""
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    data = getattr(coordinator, "data", None) if coordinator is not None else None
+    dev_rot = device_rotation_for_entry(
+        entry, live_data=data if isinstance(data, dict) else None
+    )
     return render_spec_for_entry(
-        entry, orientation=orientation_for_hass_entry(hass, entry)
+        entry,
+        orientation=orientation_for_hass_entry(hass, entry),
+        device_rotation=dev_rot,
     )
 
 _PROBE_TIMEOUT = aiohttp.ClientTimeout(total=5)

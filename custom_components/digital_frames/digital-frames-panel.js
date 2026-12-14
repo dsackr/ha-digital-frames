@@ -4447,6 +4447,7 @@
             frame.orientation  = match.orientation;
             frame.orientationLocked = !!match.orientation_locked;
             frame.deviceOrientation = match.device_orientation;
+            frame.deviceRotation = match.device_rotation ?? null;
             frame.lastImageId  = match.last_image_id;
             frame.hasThumbnail = match.has_thumbnail;
             frame.canResend = match.can_resend;
@@ -4481,6 +4482,7 @@
             orientation: f.orientation,
             orientationLocked: !!f.orientation_locked,
             deviceOrientation: f.device_orientation,
+            deviceRotation: f.device_rotation ?? null,
             lastImageId: f.last_image_id,
             hasThumbnail: f.has_thumbnail,
             canResend: f.can_resend,

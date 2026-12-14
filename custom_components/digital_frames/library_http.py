@@ -63,6 +63,7 @@ from .const import (
 )
 from .frame_types import FRAME_TYPES
 from .helpers import (
+    device_rotation_for_entry,
     orientation_for_hass_entry,
     origin_for_fraimic_entry,
     render_spec_for_entry,
@@ -785,6 +786,18 @@ class DigitalFramesFramesView(HomeAssistantView):
                                 getattr(coordinator, "data", None), dict
                             )
                             else None
+                        ),
+                        # Firmware-owned mounting rotation (0/90/180/270 CCW) or null.
+                        "device_rotation": device_rotation_for_entry(
+                            entry,
+                            live_data=(
+                                coordinator.data
+                                if coordinator is not None
+                                and isinstance(
+                                    getattr(coordinator, "data", None), dict
+                                )
+                                else None
+                            ),
                         ),
                         "size": entry.data.get(CONF_SIZE),
                         "host": entry.data.get(CONF_HOST),

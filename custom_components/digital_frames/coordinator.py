@@ -39,6 +39,7 @@ from .const import (
     API_WAKE_SCHEDULE,
     CACHE_DIRNAME,
     CONF_DEVICE_KEY,
+    CONF_DEVICE_ROTATION,
     CONF_FAST_POLL_WHEN_QUEUED,
     CONF_FRAME_ALWAYS_ON,
     CONF_HOST,
@@ -58,10 +59,12 @@ from .const import (
 )
 from .helpers import (
     device_key_from_info,
+    device_rotation_from_info,
     dimensions_from_info,
     find_frame_by_device_key,
     get_local_ip,
     mac_from_info,
+    physical_orientation_for_rotation,
 )
 
 if TYPE_CHECKING:
@@ -1495,8 +1498,22 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     data_raw = {}
                 data = data_raw if isinstance(data_raw, dict) else {}
 
+            # Firmware-owned display mounting rotation (spectra-frames / DAS2).
+            device_rotation = device_rotation_from_info(data)
+            data["device_rotation"] = device_rotation
+
             # Opportunistic accelerometer poll
             device_orientation = await self._async_poll_accelerometer(session)
+            if device_orientation is None and device_rotation is not None:
+                dims_for_orient = dimensions_from_info(data)
+                if dims_for_orient is not None:
+                    w_o, h_o = dims_for_orient
+                else:
+                    w_o = self.config_entry.data.get(CONF_WIDTH, 1200)
+                    h_o = self.config_entry.data.get(CONF_HEIGHT, 1600)
+                device_orientation = physical_orientation_for_rotation(
+                    w_o, h_o, device_rotation
+                )
             data["device_orientation"] = device_orientation
 
             # Get driver
@@ -1561,27 +1578,40 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.pending_send is not None and not self._flushing:
                 self.hass.async_create_task(self._async_flush_pending_send())
 
-            # Track the frame's reported native dimensions. entry.data
-            # width/height are always the panel's own report -- the
-            # orientation lock (entry.options, see helpers.render_spec_for_entry)
-            # is applied at render time and never written back here, so the
-            # two can't fight each other.
+            # Track the frame's reported native dimensions and firmware-owned
+            # mounting rotation. entry.data width/height/device_rotation are
+            # always the panel's own report -- the orientation lock
+            # (entry.options, see helpers.render_spec_for_entry) is applied at
+            # render time and never written back here, so the two can't fight.
+            entry_updates: dict[str, Any] = {}
             dims = dimensions_from_info(data)
             if dims is not None:
                 width, height = dims
                 curr_w = self.config_entry.data.get(CONF_WIDTH)
                 curr_h = self.config_entry.data.get(CONF_HEIGHT)
                 if width != curr_w or height != curr_h:
-                    self.hass.config_entries.async_update_entry(
-                        self.config_entry,
-                        data={**self.config_entry.data, CONF_WIDTH: width, CONF_HEIGHT: height}
-                    )
+                    entry_updates[CONF_WIDTH] = width
+                    entry_updates[CONF_HEIGHT] = height
                     _LOGGER.info(
                         "Frame %s reported new dimensions: %dx%d",
                         self.host,
                         width,
                         height,
                     )
+            if device_rotation is not None:
+                curr_rot = self.config_entry.data.get(CONF_DEVICE_ROTATION)
+                if device_rotation != curr_rot:
+                    entry_updates[CONF_DEVICE_ROTATION] = device_rotation
+                    _LOGGER.info(
+                        "Frame %s reported firmware mounting rotation: %d°",
+                        self.host,
+                        device_rotation,
+                    )
+            if entry_updates:
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry,
+                    data={**self.config_entry.data, **entry_updates},
+                )
 
             data["online"] = True
             if self._is_official_fraimic():
