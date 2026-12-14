@@ -6,7 +6,10 @@ A schedule owns *when* and *what*; it never owns *how*. Firing resolves the
 action to plain (entry_id -> image_id) mappings at fire time and hands them
 to SceneManager.async_send_mappings -- the same single executor every other
 send path terminates in -- so queue/bump semantics come for free and exist
-in exactly one place. Creating a schedule touches nothing on any frame.
+in exactly one place. Creating a schedule does not send an image. It does
+signal the coordinators, and an official frame that answers
+``/api/wake-schedule`` then gets the merged recurring times written while
+it is awake (see wake_schedule.py).
 
 Like scenes and walls, schedules are pure local state (entry_ids are
 meaningless off this HA instance), persisted in their own Store.

@@ -214,8 +214,33 @@ class SamsungCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             await self.async_send_image(image_bytes)
         except (HomeAssistantError, OSError, TimeoutError, ValueError) as err:
+            from .history import EVENT_SEND_FAILED, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_SEND_FAILED,
+                coordinator=self,
+                delivery="samsung",
+                status="failed",
+                image_id=image_id,
+                bytes_sent=len(image_bytes),
+                error=str(err),
+            )
             return {"success": False, "queued": False, "message": str(err)}
         await self.async_set_last_image(image_id=image_id, thumbnail=thumbnail)
+        from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+        await async_record_history(
+            self.hass,
+            entry_id=self.config_entry.entry_id,
+            event_type=EVENT_IMAGE_SENT,
+            coordinator=self,
+            delivery="samsung",
+            status="success",
+            image_id=image_id,
+            bytes_sent=len(image_bytes),
+        )
         return {"success": True, "queued": False}
 
     async def async_send_command(self, endpoint: str) -> int:

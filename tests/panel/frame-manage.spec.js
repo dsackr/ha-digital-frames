@@ -620,7 +620,7 @@ test.describe('Frame management: hover overlay quadrants (real mouse input)', ()
     expect(infoState.uiLinkHref).toBe('http://192.168.1.20/remote');
   });
 
-  test('configure options flow modal → greys out always_on and sleep_minutes for official Fraimic', async ({ page }) => {
+  test('configure options flow modal → greys out always_on for official Fraimic (sleep_minutes retired)', async ({ page }) => {
     await gotoPanel(page, baseUrl, { frames: FRAMES });
     
     // Open info settings first so _frameSettingsTarget is populated
@@ -634,8 +634,8 @@ test.describe('Frame management: hover overlay quadrants (real mouse input)', ()
     
     await openConfigureFor(page, 'entry_1');
 
-    // Disabled but readable; values reflect *detected* keep_awake / sleep
-    // (entry_1 has keep_awake_actual: true, sleep_minutes_actual: 25).
+    // Disabled but readable; value reflects *detected* keep_awake
+    // (entry_1 has keep_awake_actual: true). Sleep Interval is retired.
     // Long prose is behind "?", not a wall of secondary text.
     const fieldsState = await page.evaluate(() => {
       const root = document.getElementById('panel').shadowRoot;
@@ -652,24 +652,20 @@ test.describe('Frame management: hover overlay quadrants (real mouse input)', ()
         helpOpen: helpPop?.classList.contains('open'),
         helpText: helpPop?.textContent || '',
         summaryText: (alwaysRow.querySelector('.modal-file-summary') || {}).textContent || '',
-        sleepMinDisabled: sleepMin.disabled,
-        sleepMinValue: sleepMin.value,
-        sleepLabel: sleepMin.closest('.modal-row').querySelector('label span')?.textContent,
+        hasSleepMin: Boolean(sleepMin),
       };
     });
 
     expect(fieldsState.alwaysOnDisabled).toBe(true);
     expect(fieldsState.alwaysOnChecked).toBe(true);
     expect(fieldsState.alwaysOnLabel).toBe('Always on');
-    expect(fieldsState.sleepLabel).toBe('Sleep Interval');
     expect(fieldsState.summaryText).toBe('');
     expect(fieldsState.helpOpen).toBe(true);
     expect(fieldsState.helpText).toMatch(/Official Fraimic|does not allow/i);
-    expect(fieldsState.sleepMinDisabled).toBe(true);
-    expect(fieldsState.sleepMinValue).toBe('25');
+    expect(fieldsState.hasSleepMin).toBe(false);
   });
 
-  test('configure options → clone can edit Always on; Sleep greys when Always on', async ({ page }) => {
+  test('configure options → clone can edit Always on (sleep_minutes retired)', async ({ page }) => {
     const cloneFrames = [
       {
         entry_id: 'entry_clone',
@@ -683,7 +679,6 @@ test.describe('Frame management: hover overlay quadrants (real mouse input)', ()
         origin: 'clone',
         size: '13.3_clone',
         keep_awake_actual: false,
-        sleep_minutes_actual: 15,
       },
     ];
     await mockServer.stop();
@@ -705,22 +700,13 @@ test.describe('Frame management: hover overlay quadrants (real mouse input)', ()
       const root = document.getElementById('panel').shadowRoot;
       const alwaysOn = root.getElementById('flow-field-frame_always_on');
       const sleepMin = root.getElementById('flow-field-frame_sleep_minutes');
-      // Start with always-on off → sleep editable
-      alwaysOn.checked = false;
-      alwaysOn.dispatchEvent(new Event('change'));
-      const sleepEditableWhenOff = !sleepMin.disabled;
-      alwaysOn.checked = true;
-      alwaysOn.dispatchEvent(new Event('change'));
-      const sleepDisabledWhenOn = sleepMin.disabled;
       return {
         alwaysOnDisabled: alwaysOn.disabled,
-        sleepEditableWhenOff,
-        sleepDisabledWhenOn,
+        hasSleepMin: Boolean(sleepMin),
       };
     });
 
     expect(state.alwaysOnDisabled).toBe(false);
-    expect(state.sleepEditableWhenOff).toBe(true);
-    expect(state.sleepDisabledWhenOn).toBe(true);
+    expect(state.hasSleepMin).toBe(false);
   });
 });

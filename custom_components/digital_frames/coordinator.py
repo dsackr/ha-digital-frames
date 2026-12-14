@@ -10,7 +10,7 @@ import os
 import secrets
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
@@ -21,8 +21,13 @@ from homeassistant.const import STATE_HOME
 from homeassistant.core import Event, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import (
+    async_track_point_in_time,
+    async_track_state_change_event,
+)
 from homeassistant.helpers.network import get_url
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -30,22 +35,23 @@ from .const import (
     API_FRAME_PULL_BIN,
     API_IMAGE,
     API_INFO,
+    API_SLEEP,
+    API_WAKE_SCHEDULE,
     CACHE_DIRNAME,
     CONF_DEVICE_KEY,
     CONF_FAST_POLL_WHEN_QUEUED,
     CONF_FRAME_ALWAYS_ON,
-    CONF_FRAME_SLEEP_MINUTES,
     CONF_HOST,
     CONF_MAC,
     CONF_PULL_TOKEN,
     DEFAULT_FAST_POLL_WHEN_QUEUED,
     DEFAULT_FRAME_ALWAYS_ON,
-    DEFAULT_FRAME_SLEEP_MINUTES,
     DEFAULT_SCAN_INTERVAL,
     DIGITAL_FRAMES_BLE_SERVICE_UUID,
     DIGITAL_FRAMES_BLE_WAKE_CHAR_UUID,
     DOMAIN,
     FRAME_API_PULLURL,
+    SIGNAL_SCHEDULES_UPDATED,
     FRAME_API_SLEEPCONFIG,
     CONF_WIDTH,
     CONF_HEIGHT,
@@ -68,6 +74,11 @@ _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
 # How long to wait for a BLE-woken frame to come back on Wi-Fi before falling
 # back to the staged pull. Wall-clock, not iterations: each probe can itself block.
 _BLE_WAKE_WIFI_WAIT_S = 40.0
+# Official scheduled wake: start polling 10s before next_wakes[0], give the
+# frame 50s to answer, then keep waiting through a 31.5" upload (~35-45s).
+_WAKE_LEAD = timedelta(seconds=10)
+_WAKE_SEE = timedelta(seconds=50)
+_WAKE_WORK = timedelta(seconds=110)
 # How long a send waits for the frame's BLE beacon to be seen before giving up.
 _BLE_BEACON_WAIT_S = 20.0
 # After this many consecutive poll failures, trigger a subnet rescan to find
@@ -198,6 +209,25 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Bluetooth Low Energy (BLE) on-demand wake state
         self.last_ble_wake_time: float | None = None
         self.last_ble_wake_success: bool | None = None
+
+        # Official /api/wake-schedule. None until the first probe; False when
+        # the firmware 404s (cached so DAS2 and older official builds are not
+        # probed on every poll). The owned flag is true only after this
+        # process successfully wrote a schedule, so deleting the last Home
+        # Assistant schedule can turn the frame's schedule back off.
+        self.wake_schedule: dict[str, Any] | None = None
+        self.wake_schedule_conflict: str | None = None
+        self.wake_schedule_note: str | None = None
+        self._wake_schedule_supported: bool | None = None
+        self._wake_schedule_owned: bool = False
+        self._wake_window_unsub: Any = None
+        self._wake_window_at: datetime | None = None
+        self._wake_window_key: str | None = None
+        self._wake_window_handled: str | None = None
+        self._window_info: dict[str, Any] | None = None
+        self._schedule_unsub = async_dispatcher_connect(
+            hass, SIGNAL_SCHEDULES_UPDATED, self._on_schedules_updated
+        )
 
         # Cached telemetry to keep sensors available across HA restarts
         self._cached_telemetry: dict[str, Any] | None = None
@@ -478,17 +508,6 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return url
 
-    def frame_sleep_minutes(self) -> int:
-        """Deep-sleep / pull-check period (minutes) from entry options."""
-        raw = self.config_entry.options.get(
-            CONF_FRAME_SLEEP_MINUTES, DEFAULT_FRAME_SLEEP_MINUTES
-        )
-        try:
-            mins = int(raw)
-        except (TypeError, ValueError):
-            mins = DEFAULT_FRAME_SLEEP_MINUTES
-        return max(1, min(mins, 24 * 60))
-
     def frame_always_on(self) -> bool:
         """True when keep-awake / always-on is enabled in options."""
         return bool(
@@ -500,7 +519,6 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_provision_frame_pull(
         self,
         *,
-        sleep_minutes: int | None = None,
         active_sec: int | None = None,
         always_on: bool | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
@@ -510,21 +528,15 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Best-effort: fails quietly if the frame is asleep / unreachable.
         Returns True if the pull URL POST succeeded.
         """
-        if sleep_minutes is None:
-            if CONF_FRAME_SLEEP_MINUTES in self.config_entry.options:
-                sleep_minutes = self.frame_sleep_minutes()
-            elif isinstance(self.data, dict) and self.data.get("sleep_minutes") is not None:
-                try:
-                    sleep_minutes = int(self.data["sleep_minutes"])
-                except (TypeError, ValueError):
-                    sleep_minutes = self.frame_sleep_minutes()
-            else:
-                sleep_minutes = self.frame_sleep_minutes()
-
         if active_sec is None:
-            if isinstance(self.data, dict) and self.data.get("active_window_sec") is not None:
+            raw_active = None
+            if isinstance(self.data, dict):
+                raw_active = self.data.get("active_window_sec")
+                if raw_active is None and isinstance(self.data.get("power"), dict):
+                    raw_active = self.data["power"].get("active_window_sec")
+            if raw_active is not None:
                 try:
-                    active_sec = int(self.data["active_window_sec"])
+                    active_sec = int(raw_active)
                 except (TypeError, ValueError):
                     active_sec = 120
             else:
@@ -544,10 +556,11 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         req_timeout = timeout or _REQUEST_TIMEOUT
         session = async_get_clientsession(self.hass)
-        # Power mode first so always_on/sleep stick even if pullurl fails.
+        # Power mode first so always_on sticks even if pullurl fails.
+        # Periodic sleep_minutes is retired: BLE wake handles on-demand wake
+        # without periodic Wi-Fi polling.
         sleep_body = urlencode(
             {
-                "minutes": str(sleep_minutes),
                 "active_sec": str(active_sec),
                 "always_on": "1" if always_on else "0",
             }
@@ -614,11 +627,10 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if sleep_ok or pull_ok:
             _LOGGER.info(
-                "Provisioned frame %s: pull=%s sleep=%smin always_on=%s "
+                "Provisioned frame %s: pull=%s always_on=%s "
                 "(sleepconfig=%s pullurl=%s)",
                 self.host,
                 url,
-                sleep_minutes,
                 always_on,
                 sleep_ok,
                 pull_ok,
@@ -854,11 +866,32 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info("BLE wake signal successfully sent to frame %s", self.host)
             self.last_ble_wake_success = True
             self.async_update_listeners()
+            from .history import EVENT_BLE_WAKE, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_BLE_WAKE,
+                coordinator=self,
+                delivery="ble",
+                status="success",
+            )
             return True
         except Exception as err:
             _LOGGER.warning("BLE wake connection to %s failed: %s", self.host, err)
             self.last_ble_wake_success = False
             self.async_update_listeners()
+            from .history import EVENT_BLE_WAKE, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_BLE_WAKE,
+                coordinator=self,
+                delivery="ble",
+                status="failed",
+                error=str(err),
+            )
             return False
 
     def get_ble_status(self) -> dict[str, Any]:
@@ -985,6 +1018,18 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         await self.async_send_image(image_bytes)
                         await self.async_set_last_image(image_id=image_id, thumbnail=thumbnail)
                         await self.async_clear_pull_bin()
+                        from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+                        await async_record_history(
+                            self.hass,
+                            entry_id=self.config_entry.entry_id,
+                            event_type=EVENT_IMAGE_SENT,
+                            coordinator=self,
+                            delivery="ble+push",
+                            status="success",
+                            image_id=image_id,
+                            bytes_sent=len(image_bytes),
+                        )
                         self.hass.async_create_task(self.async_request_refresh())
                         return {
                             "success": True,
@@ -994,6 +1039,19 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         }
                     except Exception as err:
                         _LOGGER.warning("Push after BLE wake failed: %s", err)
+                        from .history import EVENT_SEND_FAILED, async_record_history  # noqa: PLC0415
+
+                        await async_record_history(
+                            self.hass,
+                            entry_id=self.config_entry.entry_id,
+                            event_type=EVENT_SEND_FAILED,
+                            coordinator=self,
+                            delivery="ble+push",
+                            status="failed",
+                            image_id=image_id,
+                            bytes_sent=len(image_bytes),
+                            error=str(err),
+                        )
 
             # Frame definitely asleep/unreachable: staged bin is the delivery mechanism.
             await self.async_stage_pull_bin(image_bytes)
@@ -1010,6 +1068,18 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "queued_at": time.time(),
             }
             await self._set_pending(payload)
+            from .history import EVENT_IMAGE_QUEUED, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_IMAGE_QUEUED,
+                coordinator=self,
+                delivery="pull",
+                status="queued",
+                image_id=image_id,
+                bytes_sent=len(image_bytes),
+            )
             return {
                 "success": True,
                 "queued": True,
@@ -1063,6 +1133,18 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_send_image(image_bytes)
             await self.async_set_last_image(image_id=image_id, thumbnail=thumbnail)
             await self.async_clear_pull_bin()
+            from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_IMAGE_SENT,
+                coordinator=self,
+                delivery="push",
+                status="success",
+                image_id=image_id,
+                bytes_sent=len(image_bytes),
+            )
             return {"success": True, "queued": False, "delivery": "push+pull"}
         except (aiohttp.ClientConnectionError, TimeoutError):
             await self.async_refresh()
@@ -1073,6 +1155,18 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.host,
                 )
                 await self.async_set_last_image(image_id=image_id, thumbnail=thumbnail)
+                from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+                await async_record_history(
+                    self.hass,
+                    entry_id=self.config_entry.entry_id,
+                    event_type=EVENT_IMAGE_SENT,
+                    coordinator=self,
+                    delivery="push",
+                    status="success",
+                    image_id=image_id,
+                    bytes_sent=len(image_bytes),
+                )
                 return {
                     "success": True,
                     "queued": False,
@@ -1094,6 +1188,18 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "queued_at": time.time(),
             }
             await self._set_pending(payload)
+            from .history import EVENT_IMAGE_QUEUED, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_IMAGE_QUEUED,
+                coordinator=self,
+                delivery="pull",
+                status="queued",
+                image_id=image_id,
+                bytes_sent=len(image_bytes),
+            )
             return {
                 "success": True,
                 "queued": True,
@@ -1121,6 +1227,19 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "queued_at": time.time(),
             }
             await self._set_pending(payload)
+            from .history import EVENT_SEND_FAILED, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_SEND_FAILED,
+                coordinator=self,
+                delivery="push",
+                status="failed",
+                image_id=image_id,
+                bytes_sent=len(image_bytes),
+                error=str(err),
+            )
             return {
                 "success": True,
                 "queued": True,
@@ -1170,6 +1289,18 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         image_id=pending.get("image_id"),
                         thumbnail=base64.b64decode(thumb_b64) if thumb_b64 else None,
                     )
+                    from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+                    await async_record_history(
+                        self.hass,
+                        entry_id=self.config_entry.entry_id,
+                        event_type=EVENT_IMAGE_SENT,
+                        coordinator=self,
+                        delivery="wake_flush",
+                        status="success",
+                        image_id=pending.get("image_id"),
+                        bytes_sent=len(bin_bytes),
+                    )
                     _LOGGER.info("Pushed staged image to frame %s on wake", self.host)
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.error(
@@ -1177,6 +1308,19 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "image remains staged for clone pull.",
                         self.host,
                         err,
+                    )
+                    from .history import EVENT_SEND_FAILED, async_record_history  # noqa: PLC0415
+
+                    await async_record_history(
+                        self.hass,
+                        entry_id=self.config_entry.entry_id,
+                        event_type=EVENT_SEND_FAILED,
+                        coordinator=self,
+                        delivery="wake_flush",
+                        status="failed",
+                        image_id=pending.get("image_id"),
+                        bytes_sent=len(bin_bytes),
+                        error=str(err),
                     )
             else:
                 _LOGGER.debug(
@@ -1391,6 +1535,8 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
 
             data["online"] = True
+            if self._is_official_fraimic():
+                await self.async_refresh_wake_schedule()
             self._cached_telemetry = dict(data)
             self.hass.async_create_task(self._async_persist_cached_telemetry())
             return data
@@ -1528,16 +1674,378 @@ class DigitalFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.hass.async_create_task(self.async_provision_frame_pull())
 
     # ------------------------------------------------------------------
+    # Official scheduled wake (/api/wake-schedule)
+    # ------------------------------------------------------------------
+
+    @property
+    def next_wake(self) -> str | None:
+        """ISO time of the frame's next programmed wake, if the schedule is on."""
+        from .wake_schedule import next_wake_iso  # noqa: PLC0415
+
+        return next_wake_iso(self.wake_schedule)
+
+    def _is_official_fraimic(self) -> bool:
+        try:
+            from .frame_types import ORIGIN_OFFICIAL  # noqa: PLC0415
+            from .helpers import origin_for_fraimic_entry  # noqa: PLC0415
+
+            return (
+                self.config_entry is not None
+                and origin_for_fraimic_entry(self.config_entry) == ORIGIN_OFFICIAL
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _scene_frames(self) -> dict[str, set[str]]:
+        scenes = self.hass.data.get(DOMAIN, {}).get("_scenes")
+        if scenes is None:
+            return {}
+        out: dict[str, set[str]] = {}
+        for scene in getattr(scenes, "scenes", {}).values():
+            mappings = getattr(scene, "mappings", None) or {}
+            scene_id = getattr(scene, "scene_id", None)
+            if scene_id:
+                out[scene_id] = set(mappings)
+        return out
+
+    @callback
+    def _on_schedules_updated(self) -> None:
+        """A Home Assistant schedule changed. Push the merge if we can."""
+        if self._wake_schedule_supported is True:
+            self.hass.async_create_task(self.async_sync_programmed_wake())
+
+    def async_cancel_wake_tracking(self) -> None:
+        """Drop the schedule listener and the armed wake-window timer."""
+        if self._schedule_unsub is not None:
+            self._schedule_unsub()
+            self._schedule_unsub = None
+        if self._wake_window_unsub is not None:
+            self._wake_window_unsub()
+            self._wake_window_unsub = None
+
+    def _arm_wake_window(self, document: dict[str, Any]) -> None:
+        """Arm a poll 10 seconds before the frame's next programmed wake."""
+        if self._wake_window_unsub is not None:
+            self._wake_window_unsub()
+            self._wake_window_unsub = None
+        self._wake_window_at = None
+        if not document.get("enabled"):
+            return
+        wakes = document.get("next_wakes") or []
+        if not wakes or not isinstance(wakes[0], str):
+            return
+        if wakes[0] == self._wake_window_handled:
+            return
+        self._wake_window_key = wakes[0]
+        when = dt_util.parse_datetime(wakes[0])
+        if when is None:
+            return
+        when = dt_util.as_local(when)
+        now = dt_util.now()
+        fire_at = when - _WAKE_LEAD
+        if fire_at <= now:
+            if now >= when + _WAKE_SEE:
+                return
+            fire_at = now + timedelta(seconds=1)
+        self._wake_window_at = when
+        self._wake_window_unsub = async_track_point_in_time(
+            self.hass, self._async_on_wake_window, fire_at
+        )
+
+    async def _async_on_wake_window(self, _now: datetime) -> None:
+        self._wake_window_unsub = None
+        scheduled = self._wake_window_at
+        if scheduled is None:
+            return
+        await self.async_run_wake_window(scheduled)
+        await self.async_refresh_wake_schedule()
+
+    async def async_refresh_wake_schedule(self) -> None:
+        """GET the wake schedule. A 404 is remembered so we stop asking.
+
+        Connection errors are not a 404: a sleeping frame must not be
+        recorded as "firmware too old".
+        """
+        if not self._is_official_fraimic() or self._wake_schedule_supported is False:
+            return
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.get(
+                self._base_url(API_WAKE_SCHEDULE),
+                timeout=_REQUEST_TIMEOUT,
+            ) as response:
+                if response.status == 404:
+                    self._wake_schedule_supported = False
+                    self.wake_schedule = None
+                    return
+                if response.status != 200:
+                    return
+                document = await response.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError):
+            return
+        except Exception:  # noqa: BLE001
+            # Test mocks raise when the URL was not registered. A poll of
+            # /api/info must still succeed on firmware we have not probed.
+            return
+        if not isinstance(document, dict):
+            return
+        self._wake_schedule_supported = True
+        self.wake_schedule = document
+        self._arm_wake_window(document)
+        # This GET only runs after /api/info just succeeded. self.data is still
+        # the previous poll until _async_update_data returns, so the caller
+        # passes frame_is_awake explicitly.
+        await self.async_sync_programmed_wake(frame_is_awake=True)
+
+    async def async_sync_programmed_wake(self, *, frame_is_awake: bool | None = None) -> None:
+        """POST this frame's merged Home Assistant schedules, when that is honest.
+
+        No Home Assistant schedule manager yet, or the frame is offline:
+        leave whatever the frame already stored. A conflict is surfaced and
+        not written. An empty set disables the schedule only if this process
+        is the one that turned it on.
+        """
+        from .wake_schedule import (  # noqa: PLC0415
+            contributions_for_entry,
+            plan_wake_schedule,
+            schedule_matches,
+        )
+
+        if self._wake_schedule_supported is not True:
+            return
+        awake = (
+            frame_is_awake
+            if frame_is_awake is not None
+            else bool(self.data and self.data.get("online"))
+        )
+        if not awake:
+            return
+        manager = self.hass.data.get(DOMAIN, {}).get("_schedules")
+        if manager is None:
+            return
+        records = await manager.async_list_schedules()
+        claims, note = contributions_for_entry(
+            records, self.config_entry.entry_id, self._scene_frames()
+        )
+        plan = plan_wake_schedule(claims, note=note)
+        self.wake_schedule_note = plan.note
+        if plan.action == "conflict":
+            self.wake_schedule_conflict = plan.conflict
+            return
+        self.wake_schedule_conflict = None
+        if plan.action == "push" and plan.body is not None:
+            if schedule_matches(self.wake_schedule, plan.body):
+                return
+            posted = await self._async_post_wake_schedule(plan.body)
+            if posted is not None:
+                self._wake_schedule_owned = True
+                self.wake_schedule = posted
+                self._arm_wake_window(posted)
+            return
+        if plan.action == "empty" and self._wake_schedule_owned:
+            disable = {"enabled": False}
+            if schedule_matches(self.wake_schedule, disable):
+                self._wake_schedule_owned = False
+                return
+            posted = await self._async_post_wake_schedule(disable)
+            if posted is not None:
+                self._wake_schedule_owned = False
+                self.wake_schedule = posted
+                self._arm_wake_window(posted)
+
+    async def _async_post_wake_schedule(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.post(
+                self._base_url(API_WAKE_SCHEDULE),
+                json=body,
+                timeout=_REQUEST_TIMEOUT,
+            ) as response:
+                try:
+                    payload = await response.json(content_type=None)
+                except Exception:  # noqa: BLE001
+                    payload = None
+                if response.status != 200 or not isinstance(payload, dict):
+                    _LOGGER.warning(
+                        "Wake schedule POST to %s returned %s: %s",
+                        self.host,
+                        response.status,
+                        payload,
+                    )
+                    return None
+                return payload
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as err:
+            _LOGGER.warning("Wake schedule POST to %s failed: %s", self.host, err)
+            return None
+
+    def _push_in_flight(self) -> bool:
+        task = self._active_push_task
+        return self._flushing or (task is not None and not task.done())
+
+    async def _async_probe_frame_online(self) -> bool:
+        """GET /api/info by IP. mDNS is late after a scheduled wake."""
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.get(
+                self._base_url(API_INFO),
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as response:
+                if response.status != 200:
+                    return False
+                try:
+                    payload = await response.json(content_type=None)
+                except Exception:  # noqa: BLE001
+                    payload = None
+                if isinstance(payload, dict):
+                    self._window_info = payload
+                return True
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError):
+            return False
+
+    async def _async_push_pending_for_window(self) -> bool:
+        """Push the staged image. Leave it staged when the push fails."""
+        pending = self.pending_send
+        if pending is None:
+            return True
+        bin_bytes: bytes | None = self._staged_bin
+        if bin_bytes is None and self._pull_bin_path.is_file():
+            try:
+                bin_bytes = await self.hass.async_add_executor_job(
+                    self._pull_bin_path.read_bytes
+                )
+            except OSError as err:
+                _LOGGER.warning("Could not read staged bin for %s: %s", self.host, err)
+                bin_bytes = None
+        if not bin_bytes:
+            _LOGGER.warning(
+                "Wake window for %s has a queued send but no staged image", self.host
+            )
+            return False
+        try:
+            await self.async_send_image(bin_bytes)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "Push during wake window failed for %s: %s — image stays on deck",
+                self.host,
+                err,
+            )
+            from .history import EVENT_SEND_FAILED, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_SEND_FAILED,
+                coordinator=self,
+                delivery="wake_window",
+                status="failed",
+                image_id=pending.get("image_id"),
+                bytes_sent=len(bin_bytes),
+                error=str(err),
+            )
+            return False
+        await self.async_clear_pull_bin(delay=0)
+        thumb_b64 = pending.get("thumbnail_b64")
+        await self.async_set_last_image(
+            image_id=pending.get("image_id"),
+            thumbnail=base64.b64decode(thumb_b64) if thumb_b64 else None,
+        )
+        from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+        await async_record_history(
+            self.hass,
+            entry_id=self.config_entry.entry_id,
+            event_type=EVENT_IMAGE_SENT,
+            coordinator=self,
+            delivery="wake_window",
+            status="success",
+            image_id=pending.get("image_id"),
+            bytes_sent=len(bin_bytes),
+        )
+        await self._clear_pending_if_current(pending["token"])
+        return True
+
+    async def _async_sleep_after_window(self) -> None:
+        from .wake_schedule import (  # noqa: PLC0415
+            FrameChargingError,
+            frame_should_sleep_after_upload,
+        )
+
+        keep = None
+        if isinstance(self.data, dict):
+            keep = self.data.get("keep_awake_actual")
+        if not frame_should_sleep_after_upload(self._window_info, keep_awake_actual=keep):
+            _LOGGER.info(
+                "Leaving %s awake after the wake window (charging or keep-awake)",
+                self.host,
+            )
+            return
+        try:
+            await self.async_send_command(API_SLEEP)
+        except FrameChargingError:
+            _LOGGER.info("Frame %s is charging; left awake after the wake window", self.host)
+        except aiohttp.ClientError as err:
+            _LOGGER.warning("Sleep after wake window failed for %s: %s", self.host, err)
+
+    async def async_run_wake_window(self, scheduled_at: datetime) -> None:
+        """Poll until the frame answers, push a staged image, then sleep.
+
+        Nothing is slept before ``scheduled_at``. The frame wakes early to
+        sync its clock and then naps until the real time; sleeping during
+        that early wake would skip the upload. A failed push leaves the
+        frame up and the image on deck.
+        """
+        if self._wake_window_key:
+            self._wake_window_handled = self._wake_window_key
+        see_deadline = scheduled_at + _WAKE_SEE
+        work_deadline = scheduled_at + _WAKE_WORK
+        saw_online = False
+        while dt_util.now() < work_deadline:
+            if await self._async_probe_frame_online():
+                saw_online = True
+            now = dt_util.now()
+            if saw_online and now >= scheduled_at and not self._push_in_flight():
+                if not await self._async_push_pending_for_window():
+                    return
+                await self._async_sleep_after_window()
+                return
+            if not saw_online and now >= see_deadline:
+                _LOGGER.warning(
+                    "Missed the wake window for %s; the image stays on deck",
+                    self.host,
+                )
+                return
+            await asyncio.sleep(2)
+
+    # ------------------------------------------------------------------
     # Command helpers called from services / buttons
     # ------------------------------------------------------------------
 
     async def async_send_command(self, endpoint: str) -> int:
-        """POST to the given endpoint and return the HTTP status code."""
+        """POST to the given endpoint and return the HTTP status code.
+
+        A 409 ``charging_cable_connected`` on ``/api/sleep`` is raised as
+        ``FrameChargingError``. On the developer firmware that name means
+        the battery is charging now, not merely that a cable is plugged in.
+        """
+        from .wake_schedule import FrameChargingError  # noqa: PLC0415
+
         session = async_get_clientsession(self.hass)
         try:
             async with session.post(
                 self._base_url(endpoint), timeout=_REQUEST_TIMEOUT
             ) as response:
+                if response.status == 409 and endpoint == API_SLEEP:
+                    try:
+                        body = await response.json(content_type=None)
+                    except Exception:  # noqa: BLE001
+                        body = None
+                    if (
+                        isinstance(body, dict)
+                        and body.get("error") == "charging_cable_connected"
+                    ):
+                        raise FrameChargingError(
+                            "The frame is charging, so it refused to sleep."
+                        )
                 response.raise_for_status()
                 status: int = response.status
                 _LOGGER.debug("POST %s → %s", self._base_url(endpoint), status)

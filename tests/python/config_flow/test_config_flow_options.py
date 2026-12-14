@@ -14,7 +14,6 @@ from custom_components.digital_frames.const import (
     CONF_DRIVER,
     CONF_FAST_POLL_WHEN_QUEUED,
     CONF_FRAME_ALWAYS_ON,
-    CONF_FRAME_SLEEP_MINUTES,
     CONF_ORIENTATION,
     CONF_ROTATE_LANDSCAPE_180,
     CONF_ROTATION_EDGE,
@@ -30,7 +29,6 @@ async def test_default_form_reflects_current_options(hass, make_frame_entry):
         size="31.5",
         options={
             "scan_interval": 120,
-            CONF_FRAME_SLEEP_MINUTES: 45,
             CONF_FRAME_ALWAYS_ON: True,
         },
     )
@@ -45,12 +43,11 @@ async def test_default_form_reflects_current_options(hass, make_frame_entry):
         str(k): k.default() for k in schema if getattr(k, "default", None) is not None
     }
     assert defaults["scan_interval"] == 120
-    assert defaults[CONF_FRAME_SLEEP_MINUTES] == 45
     assert defaults[CONF_FRAME_ALWAYS_ON] is True
     assert defaults[CONF_FAST_POLL_WHEN_QUEUED] is False
-    # Schema must expose both power controls for the UI / panel.
+    # Schema exposes Always on, and no longer offers retired frame_sleep_minutes.
     field_names = {str(k) for k in schema}
-    assert CONF_FRAME_SLEEP_MINUTES in field_names
+    assert "frame_sleep_minutes" not in field_names
     assert CONF_FRAME_ALWAYS_ON in field_names
     assert CONF_FAST_POLL_WHEN_QUEUED in field_names
     # Frame Type is fixed at add time — not re-offered when size is already set
@@ -155,14 +152,13 @@ async def test_official_form_defaults_use_detected_keep_awake(
         size="13.3",  # official profile
         mac="3cdc75737330",  # official OUI
         options={
-            CONF_FRAME_SLEEP_MINUTES: 15,
             CONF_FRAME_ALWAYS_ON: False,  # option says off…
         },
     )
     entry.add_to_hass(hass)
-    # …but the device reports always-on + 25m (as scraped from /info).
+    # …but the device reports always-on (as scraped from /info).
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = SimpleNamespace(
-        data={"keep_awake_actual": True, "sleep_minutes_actual": 25}
+        data={"keep_awake_actual": True}
     )
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
@@ -171,7 +167,7 @@ async def test_official_form_defaults_use_detected_keep_awake(
         str(k): k.default() for k in schema if getattr(k, "default", None) is not None
     }
     assert defaults[CONF_FRAME_ALWAYS_ON] is True
-    assert defaults[CONF_FRAME_SLEEP_MINUTES] == 25
+    assert "frame_sleep_minutes" not in defaults
 
 
 async def test_size_unset_leaves_unset_option_available(hass, make_frame_entry):
@@ -195,7 +191,6 @@ async def test_save_backfills_size_into_entry_data(hass, make_frame_entry):
         {
             "scan_interval": 300,
             CONF_FAST_POLL_WHEN_QUEUED: False,
-            CONF_FRAME_SLEEP_MINUTES: 15,
             CONF_FRAME_ALWAYS_ON: False,
             "resolution": "13.3",
             CONF_ROTATION_EDGE: "left",
@@ -206,7 +201,6 @@ async def test_save_backfills_size_into_entry_data(hass, make_frame_entry):
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.data[CONF_SIZE] == "13.3"
-    assert result["data"][CONF_FRAME_SLEEP_MINUTES] == 15
     assert result["data"][CONF_FRAME_ALWAYS_ON] is False
     assert result["data"][CONF_FAST_POLL_WHEN_QUEUED] is False
 
@@ -221,7 +215,6 @@ async def test_orientation_lock_carried_through_unrelated_save(hass, make_frame_
         {
             "scan_interval": 600,
             CONF_FAST_POLL_WHEN_QUEUED: True,
-            CONF_FRAME_SLEEP_MINUTES: 20,
             CONF_FRAME_ALWAYS_ON: True,
             CONF_ROTATION_EDGE: EDGE_RIGHT,
             "rotate_portrait_180": False,
@@ -234,7 +227,6 @@ async def test_orientation_lock_carried_through_unrelated_save(hass, make_frame_
     assert result["data"][CONF_ROTATION_EDGE] == EDGE_RIGHT
     assert result["data"][CONF_ROTATE_LANDSCAPE_180] is True
     assert result["data"][CONF_FRAME_ALWAYS_ON] is True
-    assert result["data"][CONF_FRAME_SLEEP_MINUTES] == 20
     assert result["data"][CONF_FAST_POLL_WHEN_QUEUED] is True
 
 
@@ -251,17 +243,13 @@ async def test_scan_interval_below_minimum_rejected(hass, make_frame_entry):
         schema({"scan_interval": 10})
 
 
-async def test_frame_sleep_minutes_below_minimum_rejected(hass, make_frame_entry):
-    entry = make_frame_entry()
+async def test_frame_sleep_minutes_is_retired_from_schema(hass, make_frame_entry):
+    entry = make_frame_entry(options={"frame_sleep_minutes": 15})
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    schema = result["data_schema"]
-
-    import pytest
-
-    with pytest.raises(vol.Invalid):
-        schema({CONF_FRAME_SLEEP_MINUTES: 0})
+    field_names = {str(k) for k in result["data_schema"].schema}
+    assert "frame_sleep_minutes" not in field_names
 
 
 async def test_frame_type_can_be_relabelled_between_same_layout_types(
@@ -282,7 +270,7 @@ async def test_frame_type_can_be_relabelled_between_same_layout_types(
 
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
-        {"resolution": "13.3_das2", CONF_FRAME_SLEEP_MINUTES: 1440, "scan_interval": 300},
+        {"resolution": "13.3_das2", "scan_interval": 300},
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.data[CONF_SIZE] == "13.3_das2"

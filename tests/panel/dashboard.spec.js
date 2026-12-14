@@ -165,6 +165,55 @@ test.describe('Consolidated dashboard', () => {
     expect(onDeck.text).toContain('queued');
   });
 
+  test('frame information shows the next scheduled wake and a conflict', async ({ page }) => {
+    await mockServer.stop();
+    const wakeFrames = [
+      {
+        ...FRAMES[0],
+        next_wake: '2026-11-09T06:00:00-05:00',
+        wake_schedule_conflict: null,
+        wake_schedule_note: null,
+      },
+      {
+        ...FRAMES[1],
+        next_wake: null,
+        wake_schedule_conflict: 'Fraimic stores at most four clock times.',
+      },
+    ];
+    mockServer = createMockServer({ frames: wakeFrames, images: IMAGES, scenes: SCENES });
+    baseUrl = await mockServer.start();
+    await gotoPanel(page, baseUrl, { frames: wakeFrames });
+
+    const readWake = () => page.evaluate(() => {
+      const root = document.getElementById('panel').shadowRoot;
+      const row = root.getElementById('frame-info-wake-row');
+      const val = root.getElementById('frame-info-wake');
+      return {
+        visible: !!(row && row.style.display !== 'none'),
+        text: val ? val.textContent : '',
+      };
+    });
+
+    await page.evaluate(() => {
+      const panel = document.getElementById('panel');
+      const frame = panel._frames.find((f) => f.entryId === 'entry_1');
+      panel._openFrameSettingsMenu(frame);
+    });
+    const shown = await readWake();
+    expect(shown.visible).toBe(true);
+    expect(shown.text.length).toBeGreaterThan(0);
+    expect(shown.text).not.toContain('Fraimic stores');
+
+    await page.evaluate(() => {
+      const panel = document.getElementById('panel');
+      const frame = panel._frames.find((f) => f.entryId === 'entry_2');
+      panel._openFrameSettingsMenu(frame);
+    });
+    const conflict = await readWake();
+    expect(conflict.visible).toBe(true);
+    expect(conflict.text).toContain('four clock times');
+  });
+
   test('viewing shows on-frame content; modeling blanks every unassigned tile', async ({ page }) => {
     const readTiles = () => page.evaluate(() => {
       const root = document.getElementById('panel').shadowRoot;

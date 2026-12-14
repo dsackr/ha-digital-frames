@@ -86,6 +86,20 @@ def _match_by_tag(spoken_name: str, images: list[dict[str, Any]]) -> list[dict[s
     return [img for img in images if any(target in _normalize(t) for t in img.get("tags", []))]
 
 
+def _get_frame_devices(hass: HomeAssistant) -> list[dr.DeviceEntry]:
+    """Return all registered Digital Frames devices."""
+    dev_reg = dr.async_get(hass)
+    return [
+        device
+        for device in dev_reg.devices.values()
+        if any(identifier[0] == DOMAIN for identifier in device.identifiers)
+    ]
+
+
+def _frame_display_name(device: dr.DeviceEntry) -> str:
+    return device.name_by_user or device.name or ""
+
+
 def _match_frame_device_id(hass: HomeAssistant, frame_name: str) -> str:
     """Resolve a spoken frame name to a Digital Frames device_id.
 
@@ -93,19 +107,53 @@ def _match_frame_device_id(hass: HomeAssistant, frame_name: str) -> str:
     fraimic.generate_ai_image -- exact match first, falling back to a single
     unambiguous substring match (so "office" matches "Office Frame").
     """
-    dev_reg = dr.async_get(hass)
-    frames = [
-        device
-        for device in dev_reg.devices.values()
-        if any(identifier[0] == DOMAIN for identifier in device.identifiers)
-    ]
+    frames = _get_frame_devices(hass)
     device = _match_by_name(
         frame_name,
         frames,
-        get_name=lambda d: d.name_by_user or d.name or "",
+        get_name=_frame_display_name,
         kind="frame",
     )
     return device.id
+
+
+def _resolve_frame_target(
+    hass: HomeAssistant,
+    frame_name: str | None,
+    origin_device_id: str | None,
+) -> tuple[str, str]:
+    """Resolve the target frame (device_id, display_name).
+
+    If *frame_name* was spoken (e.g. "and send it to frame 3"), match that
+    frame explicitly. Otherwise default to *origin_device_id* (the frame the
+    voice command came from), or the sole configured frame if only one exists.
+    """
+    frames = _get_frame_devices(hass)
+    if frame_name and frame_name.strip():
+        device = _match_by_name(
+            frame_name,
+            frames,
+            get_name=_frame_display_name,
+            kind="frame",
+        )
+        return device.id, (_frame_display_name(device) or frame_name)
+
+    if origin_device_id:
+        for device in frames:
+            if device.id == origin_device_id:
+                return device.id, (_frame_display_name(device) or "this frame")
+
+    if len(frames) == 1:
+        only = frames[0]
+        return only.id, (_frame_display_name(only) or "your frame")
+
+    if not frames:
+        raise HomeAssistantError("No frames are configured")
+
+    options = ", ".join(_frame_display_name(d) or "?" for d in frames)
+    raise HomeAssistantError(
+        f"Which frame should I send that to? Configured frames: {options}"
+    )
 
 
 def _match_skill_id(hass: HomeAssistant, skill_name: str) -> str:
@@ -131,8 +179,12 @@ class DigitalFramesGenerateAIImageIntent(intent.IntentHandler):
             vol.Required(
                 "prompt", description="What image to generate"
             ): intent.non_empty_string,
-            vol.Required(
-                "frame", description="Name of the frame to send it to"
+            vol.Optional(
+                "frame",
+                description=(
+                    "Name of the frame to send it to. Omit if the user did not "
+                    "specify a frame so it defaults to the originating frame."
+                ),
             ): intent.non_empty_string,
         }
 
@@ -140,12 +192,14 @@ class DigitalFramesGenerateAIImageIntent(intent.IntentHandler):
         hass = intent_obj.hass
         slots = self.async_validate_slots(intent_obj.slots)
         prompt: str = slots["prompt"]["value"]
-        frame_name: str = slots["frame"]["value"]
+        frame_name: str | None = slots.get("frame", {}).get("value")
 
         response = intent_obj.create_response()
 
         try:
-            device_id = _match_frame_device_id(hass, frame_name)
+            device_id, target_name = _resolve_frame_target(
+                hass, frame_name, intent_obj.device_id
+            )
         except HomeAssistantError as err:
             response.async_set_error(
                 intent.IntentResponseErrorCode.NO_VALID_TARGETS, str(err)
@@ -167,7 +221,7 @@ class DigitalFramesGenerateAIImageIntent(intent.IntentHandler):
             )
             return response
 
-        response.async_set_speech(f"Sure, sending that to {frame_name} now.")
+        response.async_set_speech(f"Sure, sending that to {target_name} now.")
         return response
 
 
@@ -188,8 +242,12 @@ class DigitalFramesSendSkillIntent(intent.IntentHandler):
             vol.Required(
                 "skill", description="Name of the skill to send"
             ): intent.non_empty_string,
-            vol.Required(
-                "frame", description="Name of the frame to send it to"
+            vol.Optional(
+                "frame",
+                description=(
+                    "Name of the frame to send it to. Omit if the user did not "
+                    "specify a frame so it defaults to the originating frame."
+                ),
             ): intent.non_empty_string,
         }
 
@@ -197,12 +255,14 @@ class DigitalFramesSendSkillIntent(intent.IntentHandler):
         hass = intent_obj.hass
         slots = self.async_validate_slots(intent_obj.slots)
         skill_name: str = slots["skill"]["value"]
-        frame_name: str = slots["frame"]["value"]
+        frame_name: str | None = slots.get("frame", {}).get("value")
 
         response = intent_obj.create_response()
 
         try:
-            device_id = _match_frame_device_id(hass, frame_name)
+            device_id, target_name = _resolve_frame_target(
+                hass, frame_name, intent_obj.device_id
+            )
             skill_id = _match_skill_id(hass, skill_name)
         except HomeAssistantError as err:
             response.async_set_error(
@@ -225,7 +285,7 @@ class DigitalFramesSendSkillIntent(intent.IntentHandler):
             )
             return response
 
-        response.async_set_speech(f"Sure, sending {skill_name} to {frame_name} now.")
+        response.async_set_speech(f"Sure, sending {skill_name} to {target_name} now.")
         return response
 
 
@@ -244,8 +304,12 @@ class DigitalFramesShowImageIntent(intent.IntentHandler):
             vol.Required(
                 "image_name", description="Name or filename of the image in the library"
             ): intent.non_empty_string,
-            vol.Required(
-                "frame", description="Name of the frame to send it to"
+            vol.Optional(
+                "frame",
+                description=(
+                    "Name of the frame to send it to. Omit if the user did not "
+                    "specify a frame so it defaults to the originating frame."
+                ),
             ): intent.non_empty_string,
         }
 
@@ -253,12 +317,14 @@ class DigitalFramesShowImageIntent(intent.IntentHandler):
         hass = intent_obj.hass
         slots = self.async_validate_slots(intent_obj.slots)
         image_name: str = slots["image_name"]["value"]
-        frame_name: str = slots["frame"]["value"]
+        frame_name: str | None = slots.get("frame", {}).get("value")
 
         response = intent_obj.create_response()
 
         try:
-            device_id = _match_frame_device_id(hass, frame_name)
+            device_id, target_name = _resolve_frame_target(
+                hass, frame_name, intent_obj.device_id
+            )
         except HomeAssistantError as err:
             response.async_set_error(
                 intent.IntentResponseErrorCode.NO_VALID_TARGETS, str(err)
@@ -323,7 +389,7 @@ class DigitalFramesShowImageIntent(intent.IntentHandler):
             return response
 
         response.async_set_speech(
-            f"Sure, putting {matched_image.get('voice_name') or matched_image['filename']} on {frame_name} now."
+            f"Sure, putting {matched_image.get('voice_name') or matched_image['filename']} on {target_name} now."
         )
         return response
 

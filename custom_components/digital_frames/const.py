@@ -24,11 +24,9 @@ LEGACY_DOMAIN = "fraimic"
 # Polling interval in seconds (5 minutes default)
 DEFAULT_SCAN_INTERVAL = 300
 
-# Battery frame deep-sleep between pull cycles (minutes). Written to the
-# frame via POST /sleepconfig when provisioned; also an options-flow field.
-CONF_FRAME_SLEEP_MINUTES = "frame_sleep_minutes"
-DEFAULT_FRAME_SLEEP_MINUTES = 15
 # Fraimic-style keep-awake: frame stays on Wi‑Fi (high battery cost).
+# (Retired: CONF_FRAME_SLEEP_MINUTES / periodic wake polling — BLE wake
+# wakes battery frames on demand without periodic Wi-Fi check-ins.)
 CONF_FRAME_ALWAYS_ON = "frame_always_on"
 DEFAULT_FRAME_ALWAYS_ON = False
 
@@ -58,6 +56,9 @@ API_INFO = "/api/info"
 API_RESTART = "/api/restart"
 API_SLEEP = "/api/sleep"
 API_REFRESH = "/api/refresh"
+# Official developer firmware (13.3" 0.2.29, 31.5" 0.2.31): one local
+# wake schedule. 404 means the build does not have it.
+API_WAKE_SCHEDULE = "/api/wake-schedule"
 API_IMAGE = "/api/image"
 # Clone / battery frames: frame GETs packed Spectra .bin from HA on each wake
 # (Fraimic-cloud-style pull). Path is unauthenticated; security is the token.

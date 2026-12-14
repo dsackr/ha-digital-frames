@@ -19,7 +19,6 @@ from .const import (
     CONF_DRIVER,
     CONF_FAST_POLL_WHEN_QUEUED,
     CONF_FRAME_ALWAYS_ON,
-    CONF_FRAME_SLEEP_MINUTES,
     CONF_HEIGHT,
     CONF_HOST,
     CONF_MAC,
@@ -31,7 +30,6 @@ from .const import (
     CONF_WIDTH,
     DEFAULT_FAST_POLL_WHEN_QUEUED,
     DEFAULT_FRAME_ALWAYS_ON,
-    DEFAULT_FRAME_SLEEP_MINUTES,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     DRIVER_FRAIMIC,
@@ -813,19 +811,14 @@ class DigitalFramesOptionsFlow(OptionsFlow):
         current_interval: int = self.config_entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
         )
-        current_sleep_min: int = int(
-            self.config_entry.options.get(
-                CONF_FRAME_SLEEP_MINUTES, DEFAULT_FRAME_SLEEP_MINUTES
-            )
-        )
         current_always_on: bool = bool(
             self.config_entry.options.get(
                 CONF_FRAME_ALWAYS_ON, DEFAULT_FRAME_ALWAYS_ON
             )
         )
-        # Official Fraimic: HA cannot change sleep/always-on on the device, but
-        # we scrape the live values from /info. Prefer those for the form so
-        # the greyed-out controls still *reflect* what the frame is doing.
+        # Official Fraimic: HA cannot change always-on on the device, but
+        # we scrape the live value from /info. Prefer that for the form so
+        # the greyed-out control still *reflects* what the frame is doing.
         try:
             from .const import DOMAIN  # noqa: PLC0415
             from .helpers import origin_for_fraimic_entry  # noqa: PLC0415
@@ -837,11 +830,6 @@ class DigitalFramesOptionsFlow(OptionsFlow):
             if is_official and isinstance(actual, dict):
                 if actual.get("keep_awake_actual") is not None:
                     current_always_on = bool(actual["keep_awake_actual"])
-                if actual.get("sleep_minutes_actual") is not None:
-                    try:
-                        current_sleep_min = int(actual["sleep_minutes_actual"])
-                    except (TypeError, ValueError):
-                        pass
         except Exception:  # noqa: BLE001
             pass
         current_fast_poll: bool = bool(
@@ -912,13 +900,10 @@ class DigitalFramesOptionsFlow(OptionsFlow):
             # whatever the underlying HA `roku` media_player already tracks.
             pass
         else:
-            # Battery / keep-awake controls (Fraimic family only).
+            # Battery / keep-awake control (Fraimic family only).
             schema_dict[
                 vol.Optional(CONF_FRAME_ALWAYS_ON, default=current_always_on)
             ] = bool
-            schema_dict[
-                vol.Optional(CONF_FRAME_SLEEP_MINUTES, default=current_sleep_min)
-            ] = vol.All(int, vol.Range(min=1, max=24 * 60))
 
         # No name field here: renaming goes through config_entries/update
         # (entry.title), driven by the panel's frame-settings menu. The old

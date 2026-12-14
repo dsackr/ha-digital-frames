@@ -586,6 +586,19 @@ class MeuralCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_send_image(image_bytes)
         except MeuralCloudError as err:
             _LOGGER.error("Meural cloud pin to %s failed: %s", self.host, err)
+            from .history import EVENT_SEND_FAILED, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_SEND_FAILED,
+                coordinator=self,
+                delivery="meural",
+                status="failed",
+                image_id=image_id,
+                bytes_sent=len(image_bytes),
+                error=str(err),
+            )
             return {
                 "success": False,
                 "queued": False,
@@ -595,9 +608,34 @@ class MeuralCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
             _LOGGER.error("Meural send to %s failed: %s", self.host, err)
+            from .history import EVENT_SEND_FAILED, async_record_history  # noqa: PLC0415
+
+            await async_record_history(
+                self.hass,
+                entry_id=self.config_entry.entry_id,
+                event_type=EVENT_SEND_FAILED,
+                coordinator=self,
+                delivery="meural",
+                status="failed",
+                image_id=image_id,
+                bytes_sent=len(image_bytes),
+                error=str(err),
+            )
             return {"success": False, "queued": False, "message": str(err)}
         await self.async_set_last_image(
             image_id=image_id, thumbnail=thumbnail, wire_bytes=image_bytes
+        )
+        from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+        await async_record_history(
+            self.hass,
+            entry_id=self.config_entry.entry_id,
+            event_type=EVENT_IMAGE_SENT,
+            coordinator=self,
+            delivery="meural",
+            status="success",
+            image_id=image_id,
+            bytes_sent=len(image_bytes),
         )
         return {"success": True, "queued": False}
 

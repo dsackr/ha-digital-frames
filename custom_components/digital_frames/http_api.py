@@ -104,6 +104,24 @@ class DigitalFramesFramePullBinView(HomeAssistantView):
             if body is not None:
                 if hasattr(coord, "async_clear_pull_bin"):
                     hass.async_create_task(coord.async_clear_pull_bin(delay=15))
+                from .history import EVENT_IMAGE_SENT, async_record_history  # noqa: PLC0415
+
+                pending = getattr(coord, "pending_send", None) or {}
+                image_id = pending.get("image_id") or getattr(
+                    coord, "last_image_id", None
+                )
+                hass.async_create_task(
+                    async_record_history(
+                        hass,
+                        entry_id=str(key),
+                        event_type=EVENT_IMAGE_SENT,
+                        coordinator=coord,
+                        delivery="pull",
+                        status="success",
+                        image_id=image_id,
+                        bytes_sent=len(body),
+                    )
+                )
                 return web.Response(
                     body=body,
                     content_type="application/octet-stream",
@@ -302,6 +320,10 @@ class DigitalFramesFrameStatusView(HomeAssistantView):
                 "queued": pending is not None,
                 "queued_image_id": (pending or {}).get("image_id"),
                 "queued_at": (pending or {}).get("queued_at"),
+                "next_wake": getattr(coordinator, "next_wake", None),
+                "wake_schedule_conflict": getattr(
+                    coordinator, "wake_schedule_conflict", None
+                ),
             }
         )
 

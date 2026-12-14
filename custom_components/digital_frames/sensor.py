@@ -52,6 +52,7 @@ async def async_setup_entry(
                 MeuralAmbientLightSensor(coordinator, entry),
                 MeuralFreeSpaceSensor(coordinator, entry),
                 MeuralWifiRssiSensor(coordinator, entry),
+                DigitalFramesImagesSentSensor(coordinator, entry),
             ]
         )
         return
@@ -64,6 +65,7 @@ async def async_setup_entry(
             [
                 DigitalFramesIpAddressSensor(coordinator, entry),
                 SamsungMdcReachableSensor(coordinator, entry),
+                DigitalFramesImagesSentSensor(coordinator, entry),
             ]
         )
         return
@@ -71,7 +73,12 @@ async def async_setup_entry(
     # Roku: no IP/battery of our own -- the linked media_player entity
     # already tracks its own state; just surface whether we could see it.
     if entry.data.get(CONF_DRIVER) == DRIVER_ROKU:
-        async_add_entities([RokuReachableSensor(coordinator, entry)])
+        async_add_entities(
+            [
+                RokuReachableSensor(coordinator, entry),
+                DigitalFramesImagesSentSensor(coordinator, entry),
+            ]
+        )
         return
 
     async_add_entities(
@@ -83,6 +90,7 @@ async def async_setup_entry(
             DigitalFramesIpAddressSensor(coordinator, entry),
             DigitalFramesQueuedSendSensor(coordinator, entry),
             DigitalFramesBleWakeSensor(coordinator, entry),
+            DigitalFramesImagesSentSensor(coordinator, entry),
         ]
     )
 
@@ -251,6 +259,15 @@ class DigitalFramesBatterySensor(DigitalFramesBaseSensor):
             ble_status = self.coordinator.get_ble_status()
             if ble_status:
                 extra["ble_wake"] = ble_status.get("state")
+        from .wake_schedule import battery_telemetry_attributes  # noqa: PLC0415
+
+        extra.update(battery_telemetry_attributes(data))
+        next_wake = getattr(self.coordinator, "next_wake", None)
+        if next_wake:
+            extra["next_wake"] = next_wake
+        conflict = getattr(self.coordinator, "wake_schedule_conflict", None)
+        if conflict:
+            extra["wake_schedule_conflict"] = conflict
         return self._attrs_with_online(extra or None)
 
 
@@ -641,4 +658,50 @@ class DigitalFramesBleWakeSensor(DigitalFramesBaseSensor):
             if k in status and status[k] is not None:
                 attrs[f"ble_{k}" if k in ("name", "address", "rssi") else k] = status[k]
         return attrs
+
+
+class DigitalFramesImagesSentSensor(DigitalFramesBaseSensor):
+    """Cumulative count of images delivered to this frame (persisted in history)."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_icon = "mdi:image-multiple"
+
+    def __init__(
+        self,
+        coordinator: Any,
+        entry: ConfigEntry,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{entry.entry_id}_images_sent"
+        self._attr_name = "Images Sent"
+
+    @property
+    def available(self) -> bool:
+        """Send history is persisted locally even while the frame is asleep."""
+        return True
+
+    def _stats(self) -> dict[str, Any]:
+        from .history import get_history_manager  # noqa: PLC0415
+
+        mgr = get_history_manager(self.coordinator.hass)
+        if mgr is None:
+            return {}
+        return mgr.get_frame_stats(self._entry.entry_id)
+
+    @property
+    def native_value(self) -> int:
+        return int(self._stats().get("images_sent", 0))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        st = self._stats()
+        return {
+            "last_sent_at": st.get("last_sent_at"),
+            "last_image_id": st.get("last_image_id"),
+            "last_delivery": st.get("last_delivery"),
+            "images_queued": int(st.get("images_queued", 0)),
+            "send_failed": int(st.get("send_failed", 0)),
+            "ble_wakes": int(st.get("ble_wakes", 0)),
+        }
 

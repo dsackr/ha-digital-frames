@@ -245,13 +245,11 @@ async def test_provision_sends_always_on_flag(coordinator, aioclient_mock):
     aioclient_mock.post(
         f"http://{coordinator.host}/sleepconfig",
         status=200,
-        text="OK sleep_minutes=30 active_window_sec=8 always_on=true",
+        text="OK active_window_sec=120 always_on=true",
     )
     aioclient_mock.post(f"http://{coordinator.host}/pullurl", status=200, text="ok")
 
-    with patch.object(coordinator, "frame_always_on", return_value=True), patch.object(
-        coordinator, "frame_sleep_minutes", return_value=30
-    ):
+    with patch.object(coordinator, "frame_always_on", return_value=True):
         ok = await coordinator.async_provision_frame_pull()
     assert ok is True
 
@@ -263,7 +261,7 @@ async def test_provision_sends_always_on_flag(coordinator, aioclient_mock):
         data = call[2] if len(call) > 2 else None
         body = data.decode() if isinstance(data, (bytes, bytearray)) else str(data or "")
         assert "always_on=1" in body
-        assert "minutes=30" in body
+        assert "minutes=" not in body
         found = True
         break
     assert found, f"sleepconfig not called: {aioclient_mock.mock_calls}"

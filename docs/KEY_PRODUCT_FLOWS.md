@@ -292,44 +292,47 @@ slow ESP32 sequential panels (7.3").
   wall badge + Frame Info row), `tests/panel/fraimic-card.spec.js` (ON DECK
   badge).
 
-## 4b. Frame power options (sleep interval + always-on)
-User-facing controls on the frame's **Configure / options** form and the
-Digital Frames panel frame-settings flow (standard fields, not Advanced).
+## 4b. Frame power options (always-on; sleep interval retired)
+User-facing control on the frame's **Configure / options** form and the
+Digital Frames panel frame-settings flow (standard field, not Advanced).
 
-Configure labels are short (**Always on**, **Sleep Interval**); longer
-explanations sit behind a **?** help control (click to expand). Official
-Fraimic (MAC OUI + type registry — not merely size ``13.3``) cannot change
-power settings from HA: controls are disabled but still show values
-detected from `/info` (`keep_awake_actual` / `sleep_minutes_actual`).
-Community panels stay editable; **Sleep Interval** greys when **Always on**
-is checked. Frame Information also shows Keep Awake (Actual).
+Configure shows **Always on** with longer explanation behind a **?** help
+control (click to expand). Periodic `frame_sleep_minutes` polling is retired
+now that battery frames wake on demand over BLE (KPF 40) instead of waking on
+a fixed timer. Official Fraimic (MAC OUI + type registry — not merely size
+``13.3``) cannot change power settings from HA: the control is disabled but
+still shows the value detected from `/info` (`keep_awake_actual`). Community
+panels stay editable. Frame Information also shows Keep Awake (Actual).
 
 | Option key | UI label (en) | Meaning |
 |---|---|---|
-| `frame_always_on` | Always on (keep-awake, like official Fraimic) | Frame stays on Wi‑Fi; no deep sleep. High battery cost. |
-| `frame_sleep_minutes` | Minutes between image checks | Battery: deep-sleep period. Always-on: pull re-check period. |
+| `frame_always_on` | Always on | Frame stays on Wi‑Fi; no sleep. High battery cost. |
 
-Defaults: always-on **off**, sleep **15** minutes. Saving options (or a
-successful send/setup while the frame is online) POSTs them to the frame
-via `/sleepconfig`. If the frame is asleep at save time, the next
+Default: always-on **off**. Saving options (or a successful send/setup while
+the frame is online) POSTs `always_on` and `active_sec` (never `minutes`) to
+the frame via `/sleepconfig`. If the frame is asleep at save time, the next
 successful online provision applies them.
 
 - **Entry points**: `config_flow.DigitalFramesOptionsFlow`,
-  `const.CONF_FRAME_ALWAYS_ON` / `CONF_FRAME_SLEEP_MINUTES`,
+  `const.CONF_FRAME_ALWAYS_ON`,
   `coordinator.async_provision_frame_pull`,
-  `helpers.parse_keep_awake_from_html` / `helpers.parse_sleep_minutes_from_html`,
+  `helpers.parse_keep_awake_from_html`,
   `digital-frames-panel.js` (standard field order, field disabling/greying),
   `strings.json` / `translations/en.json`.
-- **If it silently breaks**: users cannot set sleep cadence; always-on
-  never reaches the device; panel hides the field under Advanced only; official
-  fraimics let users change options that won't work on the hardware.
+- **If it silently breaks**: always-on never reaches the device; HA silently
+  resets a BLE-wake frame back to periodic timer wakes; panel hides the field
+  under Advanced only; official fraimics let users change options that won't
+  work on the hardware.
 - **Test status**: **Backend-tested** —
   `tests/python/config_flow/test_config_flow_options.py` (schema exposes
-  both keys, defaults, save round-trip, validation),
+  `frame_always_on` and omits retired `frame_sleep_minutes`, defaults, save
+  round-trip),
+  `tests/python/coordinator/test_coordinator_queue_on_sleep.py` (`POST /sleepconfig`
+  sends `always_on` without `minutes=`),
   `tests/python/unit/test_helpers_info.py` (HTML parsers for keep-awake),
   `tests/python/coordinator/test_coordinator_polling.py` (coordinator parses and updates settings).
   **Frontend-tested** —
-  `tests/panel/frame-manage.spec.js` (greying out options for official Fraimic, displaying actual status in settings popup).
+  `tests/panel/frame-manage.spec.js` and `tests/panel/flow-renderer.spec.js` (greying out `frame_always_on` for official Fraimic, omitting retired `frame_sleep_minutes`, displaying actual status in settings popup).
 
 ## 4c. Spectra 6 color test pattern (built-in library asset)
 On integration load, Digital Frames seeds a **six-box Spectra E6 color test**
@@ -348,6 +351,86 @@ verifying panel wiring, orientation, and packing on clones (e.g. 7.3" ESP32).
 - **Test status**: **Backend-tested** —
   `tests/python/unit/test_test_patterns.py`.
 
+## 4d. Official scheduled wake (firmware with `/api/wake-schedule`)
+
+Official 13.3" and 31.5" frames that answer `GET /api/wake-schedule`
+(developer firmware 0.2.29 / 0.2.31, and whatever production build ships
+it) can be told when to wake. Older official firmware 404s; that 404 is
+remembered and the frame stays on today's queue / presence path. Clone and
+DAS2 frames are not probed. They keep `/sleepconfig`, `/pullurl`, and BLE
+wake.
+
+While the frame is awake, Digital Frames merges **this frame's enabled
+recurring schedules** into the one schedule the firmware can store:
+
+- Daily times, and weekly schedules that share one weekday set, become up
+  to four `HH:MM` times. Weekdays are always sent, because an omitted list
+  is kept.
+- An hourly schedule on its own becomes `interval_minutes: 60`.
+- One-time and monthly schedules are not written to the frame. They still
+  fire in Home Assistant, and the send lands only if the frame is already
+  up. The frame info row says so.
+- Hourly mixed with a clock time, weekly schedules on different days, or
+  more than four distinct times are **not** written. Writing a simpler
+  schedule would wake the frame at the wrong times. Frame Information and
+  the battery sensor show the conflict.
+
+A send made while the frame is asleep stays on deck. Ten seconds before
+`next_wakes[0]`, Home Assistant polls `GET /api/info` by IP for up to 50
+seconds (mDNS is late after a wake), pushes the staged image, and then
+`POST /api/sleep` only if that push succeeded and the frame is not charging
+and not in its own keep-awake. A failed push leaves the frame up and the
+image on deck. The window does not sleep the frame before the scheduled
+instant: the frame wakes early, syncs its clock, and naps until the real
+time. There is no BLE wake on official firmware, so the first schedule
+still has to be written while the frame is awake, and a spontaneous send
+waits for the next programmed wake.
+
+`POST /api/sleep` returning 409 `charging_cable_connected` means the
+battery is charging now. The sleep service reports that. A full battery
+that is plugged in but not charging can still sleep; this integration does
+not treat "cable present" as "charging" unless the firmware says
+`charging: true` or returns that 409.
+
+The frames list and `frame_status` include `next_wake` and
+`wake_schedule_conflict`. Frame Information shows a Next wake row. The
+Lovelace card still shows only the ON DECK badge.
+
+Deleting the last Home Assistant schedule turns the frame schedule off
+only if this Home Assistant process is the one that wrote it. A schedule
+removed while Home Assistant is stopped is left on the frame until the
+next time Home Assistant writes one. **Gap.**
+
+- **Entry points**: `wake_schedule.py` (`contributions_for_entry`,
+  `plan_wake_schedule`, `frame_should_sleep_after_upload`),
+  `coordinator.py` (`async_refresh_wake_schedule`,
+  `async_sync_programmed_wake`, `async_run_wake_window`,
+  `_async_push_pending_for_window`, `async_send_command`),
+  `__init__.py` (`_handle_sleep`), `library_http.py`
+  (`DigitalFramesFramesView`), `http_api.py`
+  (`DigitalFramesFrameStatusView`), `sensor.py`
+  (`DigitalFramesBatterySensor.extra_state_attributes`),
+  `digital-frames-panel.js` (`_openFrameSettingsMenu`, `_wakeInfoText`).
+- **If it silently breaks**: an official frame never wakes for a daily
+  schedule; a conflicting set of schedules is written as a shorter one and
+  the frame wakes on the wrong days; a queued image is pushed and the
+  frame is then slept even though the push failed; a charging frame's
+  sleep 409 is reported as a generic network error; or every poll probes
+  `/api/wake-schedule` on a DAS2 frame.
+- **Test status**: **Backend-tested** —
+  `tests/python/unit/test_wake_schedule.py` (daily merge, weekly same days,
+  weekly conflicting days, hourly, hourly mixed with daily, five times,
+  once and monthly ignored, scene mappings, duplicate times stored once,
+  charging / keep-awake sleep decision, 0.2.31 battery fields omitted when
+  the firmware didn't send them),
+  `tests/python/coordinator/test_wake_window.py` (404 cached, DAS2 not
+  probed, daily schedule POSTed, conflict not POSTed, window pushes then
+  sleeps, failed push does not sleep, 409 is `FrameChargingError`),
+  `tests/python/setup/test_services.py`
+  (`test_sleep_service_says_when_the_frame_is_charging`).
+  **Panel-tested** — `tests/panel/dashboard.spec.js` (Frame Information
+  shows the next wake, and shows the conflict text).
+
 ## 5. HA services (send_image, send_scene, restart, sleep, refresh, generate_ai_image)
 Lets automations/scripts drive a frame: send an arbitrary media item, send
 a named scene, or issue restart/sleep/refresh commands.
@@ -363,7 +446,7 @@ a named scene, or issue restart/sleep/refresh commands.
 - **Test status**: **Backend-tested** — `tests/python/setup/test_services.py`
   (command services, send_image media resolution + path-escape rejection,
   send_scene aggregation semantics, rejection of an unprefixed arbitrary
-  filesystem path).
+  filesystem path, sleep while charging — see KPF 4d).
 
 ## 6. Voice/AI: "generate an image of X...", "show [image name] on [frame]", and "put a picture of [tag name] on [frame]"
 Custom Assist/LLM intents to generate an AI image, display a specific library image on a named frame, or randomly select and display an image matching a custom tag by voice.
@@ -1068,6 +1151,8 @@ schedule to "broken" instead of erroring at fire time.
   `_openScheduleCalendar`, `_setScheduleEnabled`, `_deleteSchedule`).
 - **If it silently breaks**: missed schedules never fire after an outage,
   or a schedule keeps trying to fire against a deleted target forever.
+  Official frames that support scheduled wake get that merge from KPF 4d;
+  a schedule saved here does not itself push an image.
 - **Test status**: Panel-tested (`schedules.spec.js` — active schedules on
   Widgets & Schedules tab, create/edit/toggle/delete, calendar launcher).
   **Backend-tested** — `tests/python/managers/test_schedules.py` (trigger/
@@ -1081,6 +1166,13 @@ Read-only device telemetry (battery/wifi/charging/firmware/IP/queued-on-deck), a
 `sensor.*_queued_image` is `idle` or `queued`; when queued, attributes
 include `image_id` (library id when known) and `queued_at` (unix time) so
 dashboards and automations can see **what** is on deck.
+
+The battery sensor also exposes firmware fields when that build sends
+them (`voltage_mv`, `cable_connected`, `sleep_delta_mv`,
+`charged_while_asleep`, `led_state`, `led_state_id`) plus `next_wake` and
+`wake_schedule_conflict` for an official scheduled wake (KPF 4d). A 0.2.29
+13.3" does not send the LED or sleep-delta fields, and those attributes
+stay absent.
 
 **Last-known battery while asleep:** a failed poll does not wipe prior
 telemetry. The coordinator returns the last successful payload with
@@ -1840,6 +1932,12 @@ On narrow/mobile viewports (`<= 720px`, such as the Home Assistant iOS/Android C
 - **If it silently breaks**: Mobile users are trapped inside the panel without a `☰` button to open the Home Assistant sidebar, `#wall-strip` gets crushed to ~45px wide beside toolbar buttons, `#wall-canvas` collapses to 2px wide or pushes the Frame Card Deck off the first screen, Frame Deck thumbnails stay blank below the fold, frame actions (`select-image`, `info`, `configure`) remain unreachable on touchscreens without hover, `.editor-overlay` bleeds underlying text or shows a 0×0 orange dot before image load, or `.tab-bar` overflows horizontally off screen.
 - **Test status**: **Panel-tested** — `tests/panel/mobile-ux.spec.js` (verifies `#mobile-app-header` and `#ha-menu-btn` dispatching `hass-toggle-menu`, bottom-docked `.tab-bar`, full-width `#wall-strip`, default Content Mode positioning `#wall-frame-deck` above the fold and `#wall-mobile-layout-btn` toggling `.wall-layout-editing` with full-width `#wall-canvas`, `.wall-deck-card` 3-state badges + live telemetry + 1-tap `Change Art` bottom-sheet staging + direct `Crop` handoff to `#editor-overlay` with 2-column grid actions, and de-cluttered 2-column `#lib-grid` in `My Gallery`).
 
+## 42. Persistent per-frame send & delivery history logs
+Home Assistant persists a durable log of every image delivery, queue event, delivery failure, and BLE wake across all configured frames (Fraimic official/clone, Meural, Samsung, and Roku) in `.storage/digital_frames_history`, storing a bounded ring buffer of up to 2,000 detailed events (timestamp, `entry_id`, `frame_name`, `event_type`, `delivery`, `status`, `image_id`, `bytes_sent`, `battery`, `error`) alongside per-frame lifetime counters so cumulative totals survive event pruning and restarts. Confirmed deliveries also fire a `digital_frames_image_sent` Home Assistant bus event for native Logbook visibility and automations. Each frame exposes a diagnostic `sensor.<frame>_images_sent` (`TOTAL_INCREASING`) entity, `/api/digital_frames/frames` includes `images_sent` and `last_sent_at`, and `GET / DELETE /api/digital_frames/history` lets callers filter events and compute per-frame send summaries over any time window (`?since=...&until=...&entry_id=...&event_type=...`).
+- **Entry points**: `history.py` (`SendHistoryManager`, `async_record_history`, `get_history_manager`, `parse_timestamp`), `history_http.py` (`DigitalFramesHistoryView`), `__init__.py` (`async_setup`), `coordinator.py` (`async_ble_wake`, `async_send_image_or_queue`, `_async_push_or_stage_fallback`, `_async_flush_pending_send`, `_async_push_pending_for_window`), `http_api.py` (`DigitalFramesFramePullBinView`), `meural_coordinator.py` (`async_send_image_or_queue`), `samsung_coordinator.py` (`async_send_image_or_queue`), `roku_coordinator.py` (`async_send_image_or_queue`), `library_http.py` (`DigitalFramesFramesView`), `sensor.py` (`DigitalFramesImagesSentSensor`).
+- **If it silently breaks**: Image deliveries still succeed on the frame, but `sensor.<frame>_images_sent` stays stuck at `0`, `/api/digital_frames/history` returns empty results or double-counts background pushes/staged pulls, or history disappears across Home Assistant restarts.
+- **Test status**: **Backend-tested** — `tests/python/unit/test_history.py` (verifies `SendHistoryManager` recording, persistence across reload, ring-buffer pruning preserving lifetime counters, `query()` and time-windowed `summary(since=...)`, `async_clear()`, `digital_frames_image_sent` HA bus events, `DigitalFramesHistoryView` GET/DELETE filtering and 400 validation, `DigitalFramesCoordinator` push vs staged-pull + `DigitalFramesFramePullBinView` completion with zero double-counting, and `DigitalFramesImagesSentSensor` state/attributes). Panel UI history viewer is not yet added (**Gap**).
+
 ---
 
 ## Coverage summary
@@ -1860,6 +1958,7 @@ On narrow/mobile viewports (`<= 720px`, such as the Home Assistant iOS/Android C
 | — | Art Factory AI image generation (KPF 38) | Retired — see KPF 38 |
 | — | Roku TV cast driver (KPF 39) | Done (backend; live hardware untested) |
 | — | Bluetooth Low Energy (BLE) on-demand wake for battery e-paper frames (KPF 40) | Done (backend; live firmware validated) |
+| — | Persistent per-frame send & delivery history logs (KPF 42) | Done (backend; panel viewer gap) |
 
 Phase 5b (plus KPF 18's widget scheduling) is scoped here but not yet
 implemented — see [TESTING_STRATEGY.md](../TESTING_STRATEGY.md) for the

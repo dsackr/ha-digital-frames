@@ -858,6 +858,18 @@ class DigitalFramesFramesView(HomeAssistantView):
                         # / queued_at let the panel show *what* is waiting,
                         # not only that something is queued.
                         **_pending_deck_fields(coordinator),
+                        # Official scheduled wake. next_wake is an ISO time
+                        # with the frame's offset; null when the schedule is
+                        # off or the firmware has no /api/wake-schedule.
+                        # wake_schedule_conflict is set when Home Assistant
+                        # schedules cannot be written without lying.
+                        "next_wake": getattr(coordinator, "next_wake", None),
+                        "wake_schedule_conflict": getattr(
+                            coordinator, "wake_schedule_conflict", None
+                        ),
+                        "wake_schedule_note": getattr(
+                            coordinator, "wake_schedule_note", None
+                        ),
                     }
                 )
 
@@ -874,7 +886,18 @@ class DigitalFramesFramesView(HomeAssistantView):
             meural_username = cloud_store.username if meural_linked else None
         except Exception:  # noqa: BLE001
             pass
+
+        from .history import get_history_manager  # noqa: PLC0415
+
+        history_mgr = get_history_manager(hass)
         for frame in frames:
+            if history_mgr is not None:
+                st = history_mgr.get_frame_stats(frame["entry_id"])
+                frame["images_sent"] = st.get("images_sent", 0)
+                frame["last_sent_at"] = st.get("last_sent_at")
+            else:
+                frame["images_sent"] = 0
+                frame["last_sent_at"] = None
             if frame.get("driver") == "meural" or frame.get("origin") == "meural":
                 frame["meural_cloud_linked"] = meural_linked
                 frame["meural_cloud_username"] = meural_username

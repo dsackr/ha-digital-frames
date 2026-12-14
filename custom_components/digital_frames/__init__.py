@@ -150,6 +150,10 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
     async_register_update_views(hass)
 
+    from .voice_http import async_register_voice_views  # noqa: PLC0415
+
+    async_register_voice_views(hass)
+
     # Set up the shared image library (storage-backend agnostic) and its
     # HTTP endpoints. This is domain-level state, not per-frame, since the
     # library is shared across every configured frame.
@@ -357,6 +361,16 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     from .messages_http import DigitalFramesMessageSendView  # noqa: PLC0415
 
     hass.http.register_view(DigitalFramesMessageSendView())
+
+    # Persistent send & delivery history log (per-frame images_sent counters,
+    # timestamped delivery/queue/failure/BLE-wake events, and REST query API).
+    from .history import SendHistoryManager  # noqa: PLC0415
+    from .history_http import DigitalFramesHistoryView  # noqa: PLC0415
+
+    history_manager = SendHistoryManager(hass)
+    await history_manager.async_load()
+    hass.data.setdefault(DOMAIN, {})["_history"] = history_manager
+    hass.http.register_view(DigitalFramesHistoryView())
 
     # One-time migration: xOTD's old per-instance (content_mode, frame,
     # schedule) model is retired in favour of frame-agnostic skills
@@ -605,6 +619,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: "ConfigEntry") -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     if unload_ok:
+        coordinator = hass.data[DOMAIN].get(entry.entry_id)
+        cancel_wake = getattr(coordinator, "async_cancel_wake_tracking", None)
+        if cancel_wake is not None:
+            cancel_wake()
         hass.data[DOMAIN].pop(entry.entry_id)
 
         # Domain-level state (the shared library, keyed "_library") lives
@@ -1004,8 +1022,13 @@ def _register_services(hass: HomeAssistant) -> None:
         _LOGGER.info("Restart command sent to frame %s", coordinator.host)
 
     async def _handle_sleep(call: ServiceCall) -> None:
+        from .wake_schedule import FrameChargingError  # noqa: PLC0415
+
         coordinator, _ = _get_coordinator_by_device_id(hass, call.data["device_id"])
-        await coordinator.async_send_command(API_SLEEP)
+        try:
+            await coordinator.async_send_command(API_SLEEP)
+        except FrameChargingError as err:
+            raise HomeAssistantError(str(err)) from err
         _LOGGER.info("Sleep command sent to frame %s", coordinator.host)
 
     async def _handle_wake(call: ServiceCall) -> None:

@@ -4081,6 +4081,10 @@
               <label>On deck</label>
               <span id="frame-info-on-deck" style="color:var(--secondary-text-color)"></span>
             </div>
+            <div class="modal-row" id="frame-info-wake-row" style="display:none">
+              <label>Next wake</label>
+              <span id="frame-info-wake" style="color:var(--secondary-text-color)"></span>
+            </div>
             <div class="feedback" id="frame-settings-fb"></div>
             <div class="modal-actions" style="flex-wrap:wrap">
               <button class="btn-primary" id="frame-settings-save">Save Changes</button>
@@ -4449,6 +4453,9 @@
             frame.queuedAt = match.queued_at || null;
             frame.keepAwakeActual = match.keep_awake_actual;
             frame.sleepMinutesActual = match.sleep_minutes_actual;
+            frame.nextWake = match.next_wake || null;
+            frame.wakeScheduleConflict = match.wake_schedule_conflict || null;
+            frame.wakeScheduleNote = match.wake_schedule_note || null;
           }
         }
         // Also surface API-only frames WS missed (e.g. device config_entries gap).
@@ -4479,6 +4486,9 @@
             queuedAt: f.queued_at || null,
             keepAwakeActual: f.keep_awake_actual,
             sleepMinutesActual: f.sleep_minutes_actual,
+            nextWake: f.next_wake || null,
+            wakeScheduleConflict: f.wake_schedule_conflict || null,
+            wakeScheduleNote: f.wake_schedule_note || null,
           });
         }
       } catch (err) {
@@ -4702,7 +4712,6 @@
         scan_interval: 'HA status poll interval (seconds)',
         fast_poll_when_queued: 'Fast-poll frame while image is queued (every 30s)',
         frame_always_on: 'Always on',
-        frame_sleep_minutes: 'Sleep Interval',
         resolution: 'Frame Type',
         rotation_edge: 'Rotated hanging (which edge is up)',
         rotate_portrait_180: 'Flip Portrait Image',
@@ -4976,8 +4985,6 @@
             standardContainer.appendChild(fieldEl);
           }
         }
-        // After both fields exist: Sleep Interval greys when Always on.
-        this._syncSleepIntervalEnabled();
 
         body.appendChild(standardContainer);
         body.appendChild(advancedToggle);
@@ -5096,22 +5103,6 @@
       row.appendChild(pop);
     }
 
-    _syncSleepIntervalEnabled() {
-      const body = this.shadowRoot.getElementById('flow-modal-body');
-      if (!body) return;
-      const alwaysOn = body.querySelector('[data-flow-field="frame_always_on"]');
-      const sleepMin = body.querySelector('[data-flow-field="frame_sleep_minutes"]');
-      if (!alwaysOn || !sleepMin) return;
-      const frame = this._frameSettingsTarget;
-      const official = this._isOfficialFraimicFrame(frame);
-      // Official: both stay read-only. Clone: sleep greys when Always on.
-      if (official) return;
-      const always = !!alwaysOn.checked;
-      sleepMin.disabled = always;
-      const sleepRow = sleepMin.closest('.modal-row');
-      if (sleepRow) sleepRow.classList.toggle('flow-field-disabled', always);
-    }
-
     _buildFlowField(field, stepKey, errorCode) {
       const row = document.createElement('div');
       row.className = 'modal-row';
@@ -5169,23 +5160,15 @@
 
       const frame = this._frameSettingsTarget;
       const isOfficialFraimic = this._isOfficialFraimicFrame(frame);
-      const powerField = field.name === 'frame_always_on'
-        || field.name === 'frame_sleep_minutes';
+      const powerField = field.name === 'frame_always_on';
 
       if (isOfficialFraimic && powerField) {
-        // Read-only: show last *detected* values from the frame.
+        // Read-only: show last *detected* value from the frame.
         if (field.name === 'frame_always_on' && frame.keepAwakeActual != null) {
           input.checked = !!frame.keepAwakeActual;
         }
-        if (field.name === 'frame_sleep_minutes' && frame.sleepMinutesActual != null) {
-          input.value = String(frame.sleepMinutesActual);
-        }
         input.disabled = true;
         row.classList.add('flow-field-disabled');
-      }
-
-      if (field.name === 'frame_always_on') {
-        input.addEventListener('change', () => this._syncSleepIntervalEnabled());
       }
 
       row.appendChild(input);
@@ -5196,12 +5179,7 @@
         helpText = isOfficialFraimic
           ? 'Detected from the frame. Official Fraimic hardware does not allow changing always-on from Home Assistant.'
           : (this._flowText(`${stepKey}.data_description.${field.name}`, '')
-            || 'When on, the frame stays on Wi‑Fi and never deep-sleeps (high battery use — best when powered).');
-      } else if (field.name === 'frame_sleep_minutes') {
-        helpText = isOfficialFraimic
-          ? 'Detected from the frame. Official Fraimic hardware does not allow changing sleep interval from Home Assistant.'
-          : (this._flowText(`${stepKey}.data_description.${field.name}`, '')
-            || 'Sleep time between check-ins for a new image.');
+            || 'When on, the frame stays on Wi‑Fi and never sleeps (high battery use — best when powered).');
       } else {
         // Other options fields: keep optional description via ? only when present.
         helpText = this._flowText(`${stepKey}.data_description.${field.name}`, '') || '';
@@ -5717,6 +5695,27 @@
       }
     }
 
+    _formatWakeInstant(iso) {
+      if (!iso) return '';
+      const when = new Date(iso);
+      if (Number.isNaN(when.getTime())) return String(iso);
+      return when.toLocaleString();
+    }
+
+    _wakeInfoText(frame) {
+      if (!frame) return '';
+      if (frame.wakeScheduleConflict) return frame.wakeScheduleConflict;
+      const parts = [];
+      if (frame.nextWake) parts.push(this._formatWakeInstant(frame.nextWake));
+      if (frame.wakeScheduleNote) parts.push(frame.wakeScheduleNote);
+      return parts.join(' ');
+    }
+
+    _wakeHint(frame) {
+      const text = this._wakeInfoText(frame);
+      return text ? ` ${text}` : '';
+    }
+
     _openFrameSettingsMenu(frame) {
       this._frameSettingsTarget = frame;
       this._stagedOrientation = null;
@@ -5775,6 +5774,18 @@
           onDeckRow.style.display = 'flex';
         } else {
           onDeckRow.style.display = 'none';
+        }
+      }
+
+      const wakeRow = this.shadowRoot.getElementById('frame-info-wake-row');
+      const wakeVal = this.shadowRoot.getElementById('frame-info-wake');
+      if (wakeRow && wakeVal) {
+        const wakeText = this._wakeInfoText(frame);
+        if (wakeText) {
+          wakeVal.textContent = wakeText;
+          wakeRow.style.display = 'flex';
+        } else {
+          wakeRow.style.display = 'none';
         }
       }
 
@@ -7519,7 +7530,7 @@
           this._renderFrames();
         } else if (result.queued) {
           fb.className = 'feedback ok';
-          fb.textContent = '⏳ Frame is asleep — image is on deck; will send when it wakes.';
+          fb.textContent = `⏳ Frame is asleep — image is on deck; will send when it wakes.${frame ? this._wakeHint(frame) : ''}`;
           if (frame) this._markFrameOnDeck(frame, imageId);
           this._renderFrames();
         } else {
@@ -11770,7 +11781,7 @@
         }
         if (queued || imageId || skillId) this._renderFrames();
         fb.textContent = queued
-          ? `⏳ ${frame.title} is asleep — content is on deck; will send on wake.`
+          ? `⏳ ${frame.title} is asleep — content is on deck; will send on wake.${this._wakeHint(frame)}`
           : `✓ Sent to ${frame.title}.`;
       } catch (err) {
         fb.className = 'feedback err';

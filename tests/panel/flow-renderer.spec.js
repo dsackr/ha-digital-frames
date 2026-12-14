@@ -198,7 +198,6 @@ test.describe('Embedded flow renderer', () => {
     const state = await flowModalState(page);
     expect(state.fields).toEqual([
       expect.objectContaining({ name: 'frame_always_on', type: 'boolean', value: false }),
-      expect.objectContaining({ name: 'frame_sleep_minutes', type: 'integer', value: '15', min: '1' }),
       expect.objectContaining({ name: 'rotate_portrait_180', type: 'boolean', inputType: 'checkbox', value: false }),
       expect.objectContaining({ name: 'rotate_landscape_180', type: 'boolean', value: false }),
       expect.objectContaining({ name: 'scan_interval', type: 'integer', inputType: 'number', value: '300', min: '30' }),
@@ -210,8 +209,6 @@ test.describe('Embedded flow renderer', () => {
     // Labels must be human-readable (not raw schema keys).
     expect(state.fields.find((f) => f.name === 'frame_always_on').label)
       .toMatch(/Always on/);
-    expect(state.fields.find((f) => f.name === 'frame_sleep_minutes').label)
-      .toMatch(/Sleep Interval/);
     expect(state.fields.find((f) => f.name === 'rotate_portrait_180').label)
       .toBe('Flip Portrait Image');
 
@@ -224,7 +221,6 @@ test.describe('Embedded flow renderer', () => {
     // Types must survive collection: integer as number, booleans as booleans.
     expect(mockServer.flowSubmissions[0].body).toEqual({
       frame_always_on: false,
-      frame_sleep_minutes: 15,
       scan_interval: 120,
       fast_poll_when_queued: false,
       rotation_edge: 'right',

@@ -118,6 +118,24 @@ async def test_command_services_call_correct_endpoint(
     assert calls == [endpoint]
 
 
+async def test_sleep_service_says_when_the_frame_is_charging(hass, make_frame_entry, monkeypatch):
+    """A charging official frame refuses sleep. The service says so."""
+    from custom_components.digital_frames.wake_schedule import FrameChargingError
+
+    entry = await _setup_frame(hass, make_frame_entry)
+    device_id = _device_id_for_entry(hass, entry)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+
+    async def _charging(_endpoint):
+        raise FrameChargingError("The frame is charging, so it refused to sleep.")
+
+    monkeypatch.setattr(coordinator, "async_send_command", _charging)
+    with pytest.raises(HomeAssistantError, match="charging"):
+        await hass.services.async_call(
+            DOMAIN, "sleep", {"device_id": device_id}, blocking=True
+        )
+
+
 async def test_command_service_unknown_device_raises(hass, make_frame_entry):
     await _setup_frame(hass, make_frame_entry)
 
