@@ -137,6 +137,16 @@ FRAME_TYPES: dict[str, FrameType] = {
         vendor=VENDOR_DAS2,
         send_timeout_s=600,
     ),
+    "31.5_das2": FrameType(
+        id="31.5_das2",
+        display_name='DAS2 Frames 31.5" (ESP32-S3)',
+        resolution=(1440, 2560),
+        byte_layout=LAYOUT_SPLIT_8_BANDS_VCHUNKS,
+        origin=ORIGIN_CLONE,
+        platform="ESP32-S3",
+        vendor=VENDOR_DAS2,
+        send_timeout_s=600,
+    ),
     "7.3": FrameType(
         id="7.3",
         display_name='DAS2 Frames 7.3" (ESP32-C6)',

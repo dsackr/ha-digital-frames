@@ -26,7 +26,7 @@ from custom_components.digital_frames.const import (
 
 async def test_default_form_reflects_current_options(hass, make_frame_entry):
     entry = make_frame_entry(
-        size="31.5",
+        size="7.3",
         options={
             "scan_interval": 120,
             CONF_FRAME_ALWAYS_ON: True,
@@ -51,7 +51,7 @@ async def test_default_form_reflects_current_options(hass, make_frame_entry):
     assert CONF_FRAME_ALWAYS_ON in field_names
     assert CONF_FAST_POLL_WHEN_QUEUED in field_names
     # Frame Type is fixed at add time — not re-offered when size is already set
-    # and no other type shares its resolution and byte layout (31.5" has none).
+    # and no other type shares its resolution and byte layout (7.3" has none).
     assert "resolution" not in field_names
 
 
@@ -274,3 +274,23 @@ async def test_frame_type_can_be_relabelled_between_same_layout_types(
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.data[CONF_SIZE] == "13.3_das2"
+
+
+async def test_31_5_frame_type_can_be_relabelled_to_das2(hass, make_frame_entry):
+    """A 31.5" added as official can be relabelled to 31.5_das2 in Options
+    because both share 1440x2560 and split_8_bands_vchunks."""
+    entry = make_frame_entry(size="31.5")
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema = result["data_schema"].schema
+    key = next(k for k in schema if str(k) == "resolution")
+    offered = set(schema[key].container)
+    assert offered == {"31.5", "31.5_das2"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {"resolution": "31.5_das2", "scan_interval": 300},
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert entry.data[CONF_SIZE] == "31.5_das2"

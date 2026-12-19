@@ -105,12 +105,13 @@ def test_das2_frames_are_their_own_vendor_not_fraimic():
     from custom_components.digital_frames.frame_types import ORIGIN_CLONE, VENDOR_DAS2
 
     das2 = frame_types_for_vendor(VENDOR_DAS2)
-    assert {ft.id for ft in das2} == {"7.3", "13.3_das2"}
+    assert {ft.id for ft in das2} == {"7.3", "13.3_das2", "31.5_das2"}
     for ft in das2:
         assert ft.origin == ORIGIN_CLONE
         assert ft.display_name.startswith("DAS2 Frames")
-    # The official 13.3" and the Pi Zero clone are not DAS2.
+    # The official 13.3", 31.5", and the Pi Zero clone are not DAS2.
     assert FRAME_TYPES["13.3"].vendor is None
+    assert FRAME_TYPES["31.5"].vendor is None
     assert FRAME_TYPES["13.3_clone"].vendor is None
 
 
@@ -118,4 +119,15 @@ def test_das2_13_3_shares_the_official_split_half_codec():
     ft = FRAME_TYPES["13.3_das2"]
     assert ft.codec_id == CODEC_SPECTRA6_SPLIT_HALF
     assert ft.resolution == FRAME_TYPES["13.3"].resolution
+    assert ft.platform == "ESP32-S3"
+
+
+def test_das2_31_5_shares_the_official_split_8_bands_codec():
+    from custom_components.digital_frames.frame_types import (
+        CODEC_SPECTRA6_SPLIT_8_BANDS_VCHUNKS,
+    )
+
+    ft = FRAME_TYPES["31.5_das2"]
+    assert ft.codec_id == CODEC_SPECTRA6_SPLIT_8_BANDS_VCHUNKS
+    assert ft.resolution == FRAME_TYPES["31.5"].resolution
     assert ft.platform == "ESP32-S3"

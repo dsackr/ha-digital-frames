@@ -936,7 +936,7 @@ class DigitalFramesOptionsFlow(OptionsFlow):
                 ] = vol.In(size_options)
             elif current_size in FRAME_TYPES:
                 # Re-label between types that share a resolution AND a byte
-                # layout (13.3 official / 13.3_clone / 13.3_das2): the packed
+                # layout (13.3 / 13.3_clone / 13.3_das2, or 31.5 / 31.5_das2): the packed
                 # payload is identical, only origin/vendor differ, so this can
                 # never garble an image. It lets a frame added under the
                 # wrong type be corrected without removing it (which would

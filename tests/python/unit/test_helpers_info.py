@@ -137,6 +137,12 @@ def test_detect_frame_type_from_info_vendor_settles_shared_13_3():
     by_dims = {"vendor": "DAS2", "display": {"width_px": 1200, "height_px": 1600}}
     assert detect_frame_type_from_info(by_dims) == "13.3_das2"
 
+    by_text_315 = {"vendor": "DAS2", "display": {"device_type": '31.5" Fraimic E-Ink'}}
+    assert detect_frame_type_from_info(by_text_315) == "31.5_das2"
+
+    by_dims_315 = {"vendor": "DAS2", "display": {"width_px": 1440, "height_px": 2560}}
+    assert detect_frame_type_from_info(by_dims_315) == "31.5_das2"
+
     c6 = {"vendor": "DAS2", "display": {"device_type": '7.3" E-Ink', "width_px": 800, "height_px": 480}}
     assert detect_frame_type_from_info(c6) == "7.3"
 
