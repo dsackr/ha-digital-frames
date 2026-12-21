@@ -12882,7 +12882,22 @@
       if (skill.content_mode === 'image_album') {
         subLabel = `Album: ${this._esc(cfg.album || '')}`;
       } else if (skill.content_mode === 'image_feed') {
-        subLabel = `Feed: ${this._esc(cfg.feed_provider || '')}`;
+        const feedLabels = {
+          nasa_apod: 'NASA APOD',
+          wikimedia_potd: 'Wikimedia POTD',
+          bing_wallpaper: 'Bing Daily Wallpaper',
+          art_institute_chicago: 'Art Institute of Chicago',
+          met_museum: 'The Met Museum',
+          cleveland_museum: 'Cleveland Museum of Art',
+          unsplash: 'Unsplash',
+          nasa_earth_observatory: 'NASA Earth Observatory',
+        };
+        const prov = cfg.feed_provider || '';
+        const provLabel = feedLabels[prov] || prov;
+        const extra = prov === 'unsplash' && String(cfg.unsplash_query || '').trim()
+          ? ` · ${String(cfg.unsplash_query).trim()}`
+          : '';
+        subLabel = `Feed: ${this._esc(provLabel)}${this._esc(extra)}`;
       } else if (skill.content_mode === 'newspaper') {
         const paper = cfg.paper_name || 'The Daily Frame';
         const topics = String(cfg.topics || '').trim();
@@ -13398,12 +13413,27 @@
             { value: 'nasa_apod', label: 'NASA Astronomy Picture of the Day' },
             { value: 'wikimedia_potd', label: 'Wikimedia Picture of the Day' },
             { value: 'bing_wallpaper', label: 'Bing Daily Wallpaper' },
+            { value: 'art_institute_chicago', label: 'Art Institute of Chicago (Artwork of the Day)' },
+            { value: 'met_museum', label: 'The Met Museum (Highlight of the Day)' },
+            { value: 'cleveland_museum', label: 'Cleveland Museum of Art (Open Access)' },
+            { value: 'unsplash', label: 'Unsplash (Daily Photo)' },
+            { value: 'nasa_earth_observatory', label: 'NASA Earth Observatory (Image of the Day)' },
           ],
         },
         {
           name: 'nasa_api_key', type: 'string', label: 'NASA API Key (optional)', required: false,
           placeholder: 'Leave blank to use DEMO_KEY',
           show_if: { field: 'feed_provider', equals: 'nasa_apod' },
+        },
+        {
+          name: 'unsplash_access_key', type: 'string', label: 'Unsplash Access Key', required: true,
+          placeholder: 'Free Access Key from unsplash.com/developers',
+          show_if: { field: 'feed_provider', equals: 'unsplash' },
+        },
+        {
+          name: 'unsplash_query', type: 'string', label: 'Unsplash Topic / Search (optional)', required: false,
+          placeholder: 'e.g. nature, architecture, mountains',
+          show_if: { field: 'feed_provider', equals: 'unsplash' },
         },
         {
           name: 'album', type: 'select', label: 'Album',

@@ -60,7 +60,7 @@ class _FakeLibrary:
 
     async def async_upload(self, filename, raw_bytes, albums=None):
         record = {"image_id": f"uploaded_{len(self.uploads)}", "filename": filename, "albums": list(albums or [])}
-        self.uploads.append(record)
+        self.uploads.append({**record, "raw": raw_bytes})
         self.images.append(record)
         return record
 
@@ -372,6 +372,228 @@ async def test_image_feed_concurrent_renders_deduplicate_in_flight_fetches(
     assert res2["kind"] == "image_id"
     assert res1["image_id"] == res2["image_id"]
     assert len(fake_library.uploads) == 1
+
+
+async def test_image_feed_art_institute_chicago_orientation_aware_and_dedup(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
+):
+    portrait_1 = make_frame_entry(entry_id="e_p1", width=1440, height=2560, size="31.5_das2")
+    portrait_2 = make_frame_entry(entry_id="e_p2", width=1200, height=1600, size="13.3")
+    landscape_1 = make_frame_entry(entry_id="e_l1", width=800, height=480, size="7.3")
+    for e in (portrait_1, portrait_2, landscape_1):
+        e.add_to_hass(hass)
+
+    aic_payload = {
+        "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
+        "data": [
+            {
+                "id": 11,
+                "title": "Portrait Painting",
+                "image_id": "img-portrait-1",
+                "thumbnail": {"width": 1200, "height": 1800},
+            },
+            {
+                "id": 22,
+                "title": "Landscape Painting",
+                "image_id": "img-landscape-1",
+                "thumbnail": {"width": 1800, "height": 1200},
+            },
+        ],
+    }
+    aioclient_mock.get(
+        "https://api.artic.edu/api/v1/artworks/search",
+        json=aic_payload,
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-portrait-1/full/1686,/0/default.jpg",
+        content=b"aic-portrait-jpeg",
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-landscape-1/full/1686,/0/default.jpg",
+        content=b"aic-landscape-jpeg",
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "AIC Daily", "image_feed", {"feed_provider": "art_institute_chicago"}
+    )
+
+    r_p1 = await skill_manager.async_render_for_entry(created["skill_id"], portrait_1)
+    r_p2 = await skill_manager.async_render_for_entry(created["skill_id"], portrait_2)
+    r_l1 = await skill_manager.async_render_for_entry(created["skill_id"], landscape_1)
+
+    # Both portrait frames share the same portrait artwork (1 download)
+    assert r_p1["image_id"] == r_p2["image_id"]
+    # Landscape frame picks the landscape artwork separately
+    assert r_l1["image_id"] != r_p1["image_id"]
+    assert len(fake_library.uploads) == 2
+    assert "_portrait_11.jpg" in fake_library.uploads[0]["filename"]
+    assert fake_library.uploads[0]["raw"] == b"aic-portrait-jpeg"
+    assert "_landscape_22.jpg" in fake_library.uploads[1]["filename"]
+    assert fake_library.uploads[1]["raw"] == b"aic-landscape-jpeg"
+
+
+async def test_image_feed_met_museum_v1_1_public_domain_and_orientation(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
+):
+    portrait = make_frame_entry(entry_id="e_p", width=1440, height=2560, size="31.5_das2")
+    portrait.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://collectionapi.metmuseum.org/public/collection/v1.1/search",
+        json={"total": 2, "objectIDs": [101, 202]},
+    )
+    # 101 is not public domain -> skipped; 202 is public domain portrait -> picked
+    aioclient_mock.get(
+        "https://collectionapi.metmuseum.org/public/collection/v1/objects/101",
+        json={"objectID": 101, "isPublicDomain": False, "primaryImage": "https://images.metmuseum.org/private.jpg"},
+    )
+    aioclient_mock.get(
+        "https://collectionapi.metmuseum.org/public/collection/v1/objects/202",
+        json={
+            "objectID": 202,
+            "isPublicDomain": True,
+            "primaryImage": "https://images.metmuseum.org/public_portrait.jpg",
+            "measurements": [{"elementMeasurements": {"Width": 50.0, "Height": 80.0}}],
+        },
+    )
+    aioclient_mock.get(
+        "https://images.metmuseum.org/public_portrait.jpg",
+        content=b"met-portrait-jpeg",
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "Met Daily", "image_feed", {"feed_provider": "met_museum"}
+    )
+    res = await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    assert res["kind"] == "image_id"
+    assert len(fake_library.uploads) == 1
+    assert "_portrait_202.jpg" in fake_library.uploads[0]["filename"]
+    assert fake_library.uploads[0]["raw"] == b"met-portrait-jpeg"
+
+
+async def test_image_feed_cleveland_museum_prefers_print_and_orientation(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
+):
+    portrait = make_frame_entry(entry_id="e_p", width=1440, height=2560, size="31.5_das2")
+    portrait.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://openaccess-api.clevelandart.org/api/artworks/",
+        json={
+            "data": [
+                {
+                    "id": 94979,
+                    "title": "Portrait Work",
+                    "images": {
+                        "web": {"url": "https://openaccess-cdn.clevelandart.org/web.jpg", "width": "748", "height": "893"},
+                        "print": {"url": "https://openaccess-cdn.clevelandart.org/print.jpg", "width": "2849", "height": "3400"},
+                    },
+                },
+                {
+                    "id": 151904,
+                    "title": "Landscape Work",
+                    "images": {
+                        "print": {"url": "https://openaccess-cdn.clevelandart.org/land.jpg", "width": "3400", "height": "2247"},
+                    },
+                },
+            ]
+        },
+    )
+    aioclient_mock.get(
+        "https://openaccess-cdn.clevelandart.org/print.jpg",
+        content=b"cleveland-print-jpeg",
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "Cleveland Daily", "image_feed", {"feed_provider": "cleveland_museum"}
+    )
+    res = await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    assert res["kind"] == "image_id"
+    assert len(fake_library.uploads) == 1
+    assert "_portrait_94979.jpg" in fake_library.uploads[0]["filename"]
+    assert fake_library.uploads[0]["raw"] == b"cleveland-print-jpeg"
+
+
+async def test_image_feed_unsplash_requires_key_and_deduplicates_daily(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
+):
+    await skill_manager.async_load()
+    with pytest.raises(SkillError, match="unsplash_access_key"):
+        await skill_manager.async_save_skill(
+            "Unsplash Missing Key", "image_feed", {"feed_provider": "unsplash"}
+        )
+
+    portrait_1 = make_frame_entry(entry_id="e_u1", width=1440, height=2560, size="31.5_das2")
+    portrait_2 = make_frame_entry(entry_id="e_u2", width=1200, height=1600, size="13.3")
+    portrait_1.add_to_hass(hass)
+    portrait_2.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://api.unsplash.com/photos/random",
+        json={
+            "id": "abc123XYZ",
+            "urls": {"raw": "https://images.unsplash.com/photo-1?ixid=test"},
+        },
+    )
+    aioclient_mock.get(
+        "https://images.unsplash.com/photo-1?ixid=test&w=2000&fm=jpg&q=85",
+        content=b"unsplash-portrait-jpeg",
+    )
+
+    created = await skill_manager.async_save_skill(
+        "Unsplash Nature",
+        "image_feed",
+        {
+            "feed_provider": "unsplash",
+            "unsplash_access_key": "secret-access-key",
+            "unsplash_query": "mountains",
+        },
+    )
+    r1 = await skill_manager.async_render_for_entry(created["skill_id"], portrait_1)
+    r2 = await skill_manager.async_render_for_entry(created["skill_id"], portrait_2)
+
+    assert r1["image_id"] == r2["image_id"]
+    assert len(fake_library.uploads) == 1
+    assert "_portrait_mountains_abc123xyz.jpg" in fake_library.uploads[0]["filename"]
+    assert fake_library.uploads[0]["raw"] == b"unsplash-portrait-jpeg"
+
+
+async def test_image_feed_nasa_earth_observatory_parses_malformed_xmlns_rss(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
+):
+    entry = make_frame_entry(entry_id="e_eo")
+    entry.add_to_hass(hass)
+
+    # Mirrors NASA Science's live WordPress RSS feed (missing space before xmlns:media
+    # and HTML-escaped &amp; inside the hero <img src>).
+    rss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" '
+        'xmlns:apod="https://science.nasa.gov/apod/"xmlns:media="http://search.yahoo.com/mrss/">'
+        "<channel><item><title>Blue Planet</title>"
+        '<description><![CDATA[<img src="https://assets.science.nasa.gov/eo/earth.jpg?w=2000&amp;h=1998&amp;fit=clip" />]]></description>'
+        "</item></channel></rss>"
+    )
+    aioclient_mock.get(
+        "https://earthobservatory.nasa.gov/feeds/image-of-the-day.rss",
+        text=rss_xml,
+    )
+    aioclient_mock.get(
+        "https://assets.science.nasa.gov/eo/earth.jpg?w=2000&h=1998&fit=clip",
+        content=b"nasa-eo-jpeg",
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "Earth Obs", "image_feed", {"feed_provider": "nasa_earth_observatory"}
+    )
+    res = await skill_manager.async_render_for_entry(created["skill_id"], entry)
+    assert res["kind"] == "image_id"
+    assert len(fake_library.uploads) == 1
+    assert fake_library.uploads[0]["filename"].endswith("_earth.jpg")
+    assert fake_library.uploads[0]["raw"] == b"nasa-eo-jpeg"
 
 
 # ---------------------------------------------------------------------------

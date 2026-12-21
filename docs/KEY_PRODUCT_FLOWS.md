@@ -1342,7 +1342,9 @@ across every visit to the Frames panel for the life of the browser tab.
 ## 28. Live content (skills / xOTD renderer): reusable content generators
 **(Content platform: Widgets & Schedules tab — was "Daily Content / skills".)**
 User creates named presets (word/quote/joke/scripture of the day, image feeds
-like NASA APOD / Wikimedia POTD / Bing wallpaper, or random-from-album) and
+like NASA APOD, Wikimedia POTD, Bing wallpaper, Art Institute of Chicago,
+The Met Museum, Cleveland Museum of Art, Unsplash, or NASA Earth Observatory,
+or random-from-album) and
 sends one to any frame — ad hoc ("Send Now" on the Widgets & Schedules tab, the
 Lovelace card's Daily picker), staged into a scene via the wall picker, or on a
 schedule. The tab surfaces active frame schedules on top, saved widget presets
@@ -1358,10 +1360,12 @@ handle both dictionary-style and string-style calendar event start/end times
 to support different HA versions. Both paths use
 `text_skill_payload_for_codec` for Spectra vs Meural JPEG.
 Image modes resolve to a library image_id (feeds upload the fetched photo
-into the library first, reusing the existing image if already downloaded for today or currently fetching in-flight) and use the normal library codec path.
+into the library first, reusing the existing image if already downloaded for today or currently fetching in-flight; orientation-aware feeds — Art Institute of Chicago, The Met Museum, Cleveland Museum of Art, and Unsplash — match the target frame's effective portrait/landscape orientation and deduplicate per orientation per day) and use the normal library codec path.
 - **Entry points**: `skills.py` (`SkillManager.async_save_skill` /
   `async_render_for_entry` / `_async_render_text` / `_async_render_agenda` /
-  `_async_fetch_image_feed` / `_async_fetch_image_feed_uncached` / `_async_pick_image_album`), `ai_enhancer.py`
+  `_async_fetch_image_feed` / `_async_fetch_image_feed_uncached` /
+  `_target_orientation_for_entry` / `_find_existing_feed_image` /
+  `_extract_nasa_eo_image_url` / `_async_pick_image_album`), `ai_enhancer.py`
   (`async_generate_ai_enhanced_image`, `build_ai_prompt`, `has_ai_image_service`),
   `const.py` (`AGENDA_RENDERER_PINNED_BASE`),
   `panel_codec.py` (`text_skill_payload_for_codec`),
@@ -1409,15 +1413,20 @@ into the library first, reusing the existing image if already downloaded for tod
   Fixed so `_async_fetch_image_feed_uncached` checks whether today's feed image
   is already present in the `Image of the Day` album before downloading, and
   `_async_fetch_image_feed` deduplicates concurrent in-flight fetches across frames.
-- **Test status**: **Backend-tested** —
+- **Test status**: **Backend-tested & Panel-tested** —
   `tests/python/managers/test_skills.py` (CRUD, per-mode render dispatch,
-  feed fetch/upload, deduplicating image feed downloads and album uploads
+  feed fetch/upload for NASA APOD, Art Institute of Chicago, The Met Museum v1.1,
+  Cleveland Museum of Art, Unsplash, and NASA Earth Observatory RSS,
+  orientation-aware daily artwork selection and per-orientation library deduplication,
+  deduplicating image feed downloads and album uploads
   when scheduled/rendered across multiple frames, in-flight fetch deduplication,
   subprocess lifecycle + cleanup, preview-PNG generation with graceful degradation,
   Meural JPEG re-encode from text-skill bin, Samsung PNG re-encode from
   text-skill bin never falls through to raw Spectra bytes, a rotation-locked
   Spectra frame with a malformed renderer bin raises `SkillError` instead of
   silently sending the un-rotated bin),
+  `tests/panel/skills.spec.js` (widget modal conditional fields for all 8
+  `image_feed` providers including NASA API key and Unsplash access key/query),
   `tests/python/managers/test_live_quick_setup.py` (daily schedule create,
   on_demand_only, missing skill),
   `tests/python/managers/test_scenes.py` (bin renders thread their

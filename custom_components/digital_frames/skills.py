@@ -38,10 +38,13 @@ Day" mapped to five frames in one scene could show five different jokes.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import html
 import json
 import logging
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -90,7 +93,28 @@ _CONTENT_MODES = _TEXT_CONTENT_MODES + _IMAGE_SUB_MODES + (
     _AGENDA_MODE,
     _NEWSPAPER_MODE,
 )
-_IMAGE_FEED_PROVIDERS = ("nasa_apod", "wikimedia_potd", "bing_wallpaper")
+_IMAGE_FEED_PROVIDERS = (
+    "nasa_apod",
+    "wikimedia_potd",
+    "bing_wallpaper",
+    "art_institute_chicago",
+    "met_museum",
+    "cleveland_museum",
+    "unsplash",
+    "nasa_earth_observatory",
+)
+_ORIENTATION_AWARE_FEED_PROVIDERS = frozenset(
+    {
+        "art_institute_chicago",
+        "met_museum",
+        "cleveland_museum",
+        "unsplash",
+    }
+)
+_FEED_USER_AGENT = (
+    "ha-digital-frames/1.0 (Home Assistant; "
+    "https://github.com/dsackr/ha-digital-frames)"
+)
 _IMAGE_OTD_ALBUM = "Image of the Day"
 
 _SCRIPT_CACHE_TTL = 3600  # seconds -- the renderer script changes far less often than the pack catalog
@@ -161,6 +185,77 @@ class SkillError(Exception):
     it into a per-mapping failure, same as any other resolution error."""
 
 
+def _daily_seed(provider: str, today_str: str, orientation: str, extra: str = "") -> int:
+    """Deterministic daily integer seed for museum feed selection."""
+    digest = hashlib.sha256(
+        f"{provider}:{today_str}:{orientation}:{extra}".encode("utf-8")
+    ).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def _slug_for_filename(text: str) -> str:
+    """Sanitize *text* into a short lowercase filename-safe token."""
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", text.strip().lower()).strip("_")
+    return cleaned[:32]
+
+
+def _matches_orientation(width: float, height: float, target_orient: str) -> bool:
+    """Return True when (*width*, *height*) matches 'portrait' or 'landscape'."""
+    if width <= 0 or height <= 0:
+        return False
+    if target_orient == "landscape":
+        return width >= height
+    return height >= width
+
+
+def _met_object_dimensions(obj: dict[str, Any]) -> tuple[float, float] | None:
+    """Extract (width, height) from a Met Museum object's measurements list."""
+    measurements = obj.get("measurements")
+    if not isinstance(measurements, list):
+        return None
+    for entry in measurements:
+        if not isinstance(entry, dict):
+            continue
+        em = entry.get("elementMeasurements")
+        if not isinstance(em, dict):
+            continue
+        w = em.get("Width")
+        h = em.get("Height")
+        try:
+            wf = float(w)
+            hf = float(h)
+        except (TypeError, ValueError):
+            continue
+        if wf > 0 and hf > 0:
+            return (wf, hf)
+    return None
+
+
+def _extract_nasa_eo_image_url(rss_text: str) -> str | None:
+    """Extract the hero image URL from NASA Earth Observatory's IOTD RSS feed.
+
+    Uses regex extraction over the first ``<item>`` rather than strict XML
+    parsing because NASA Science's WordPress RSS template has emitted malformed
+    namespace attributes (missing whitespace between ``xmlns:*`` declarations).
+    """
+    match = re.search(r"<item\b[^>]*>(.*?)</item>", rss_text, re.DOTALL | re.IGNORECASE)
+    if not match:
+        return None
+    item_xml = match.group(1)
+
+    for pattern in (
+        r"<enclosure\b[^>]*\burl=[\"']([^\"']+)[\"']",
+        r"<media:content\b[^>]*\burl=[\"']([^\"']+)[\"']",
+        r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"']",
+    ):
+        url_match = re.search(pattern, item_xml, re.IGNORECASE)
+        if url_match:
+            candidate = html.unescape(url_match.group(1)).strip()
+            if candidate.startswith(("http://", "https://")):
+                return candidate
+    return None
+
+
 def _validate_mode_config(content_mode: str, mode_config: Any) -> dict[str, Any]:
     """Text modes accept whatever the xotd catalog pack's own config_schema
     collected -- validated generically by the panel's schema-driven form,
@@ -173,6 +268,10 @@ def _validate_mode_config(content_mode: str, mode_config: Any) -> dict[str, Any]
         provider = mode_config.get("feed_provider")
         if provider not in _IMAGE_FEED_PROVIDERS:
             raise SkillError(f"Invalid feed_provider: {provider!r}")
+        if provider == "unsplash" and not str(
+            mode_config.get("unsplash_access_key") or ""
+        ).strip():
+            raise SkillError("Unsplash feed requires an unsplash_access_key")
     else:  # image_album
         if not mode_config.get("album"):
             raise SkillError("image_album mode needs an album")
@@ -242,7 +341,7 @@ class SkillManager:
         # every caller after the first await the same render.
         self._wall_canvas_renders: dict[tuple[Any, ...], "asyncio.Task"] = {}
         # (provider, date_str) -> in-flight feed fetch Task
-        self._in_flight_feed_fetches: dict[tuple[str, str], "asyncio.Task[str]"] = {}
+        self._in_flight_feed_fetches: dict[tuple[str, ...], "asyncio.Task[str]"] = {}
 
     async def async_load(self) -> None:
         stored = await self._store.async_load() or {}
@@ -965,17 +1064,78 @@ class SkillManager:
         finally:
             await self.hass.async_add_executor_job(shutil.rmtree, run_dir, True)
 
-    async def _async_fetch_image_feed(self, skill: Skill) -> str:
-        provider = skill.config.get("feed_provider")
+    def _target_orientation_for_entry(
+        self, entry: "ConfigEntry | None"
+    ) -> str:
+        """Resolve 'portrait' or 'landscape' from *entry*'s effective render spec."""
+        if entry is None:
+            return "portrait"
+        from .helpers import render_spec_for_hass_entry  # noqa: PLC0415
+
+        spec = render_spec_for_hass_entry(self.hass, entry)
+        return "portrait" if spec.height >= spec.width else "landscape"
+
+    async def _find_existing_feed_image(
+        self,
+        *,
+        filename: str | None = None,
+        prefix: str | None = None,
+    ) -> str | None:
+        """Return an existing Image of the Day library image_id matching *filename* or *prefix*."""
+        existing_images = await self._library.async_list_images()
+        for img in existing_images:
+            albums = (
+                img.get("albums")
+                if isinstance(img, dict)
+                else getattr(img, "albums", [])
+            )
+            if _IMAGE_OTD_ALBUM not in (albums or []):
+                continue
+            img_filename = (
+                img.get("filename")
+                if isinstance(img, dict)
+                else getattr(img, "filename", None)
+            )
+            if not img_filename:
+                continue
+            matched = (filename is not None and img_filename == filename) or (
+                prefix is not None and img_filename.startswith(prefix)
+            )
+            if matched:
+                image_id = (
+                    img.get("image_id")
+                    if isinstance(img, dict)
+                    else getattr(img, "image_id", None)
+                )
+                if image_id:
+                    return image_id
+        return None
+
+    async def _async_fetch_image_feed(
+        self, skill: Skill, entry: "ConfigEntry | None" = None
+    ) -> str:
+        provider = str(skill.config.get("feed_provider") or "")
         today_str = dt_util.now().strftime("%Y-%m-%d")
-        key = (str(provider), today_str)
+        target_orient = (
+            self._target_orientation_for_entry(entry)
+            if provider in _ORIENTATION_AWARE_FEED_PROVIDERS
+            else ""
+        )
+        query_key = (
+            str(skill.config.get("unsplash_query") or "").strip().lower()
+            if provider == "unsplash"
+            else ""
+        )
+        key = (provider, today_str, target_orient, query_key)
 
         if key in self._in_flight_feed_fetches:
             return await self._in_flight_feed_fetches[key]
 
         async def _do_fetch() -> str:
             try:
-                return await self._async_fetch_image_feed_uncached(skill)
+                return await self._async_fetch_image_feed_uncached(
+                    skill, target_orient=target_orient or "portrait"
+                )
             finally:
                 self._in_flight_feed_fetches.pop(key, None)
 
@@ -983,10 +1143,14 @@ class SkillManager:
         self._in_flight_feed_fetches[key] = task
         return await task
 
-    async def _async_fetch_image_feed_uncached(self, skill: Skill) -> str:
+    async def _async_fetch_image_feed_uncached(
+        self, skill: Skill, *, target_orient: str = "portrait"
+    ) -> str:
         provider = skill.config.get("feed_provider")
         session = async_get_clientsession(self.hass)
         today = dt_util.now()
+        today_str = today.strftime("%Y-%m-%d")
+        ua_headers = {"User-Agent": _FEED_USER_AGENT}
 
         try:
             if provider == "nasa_apod":
@@ -1004,14 +1168,16 @@ class SkillManager:
                         f"Today's APOD is not an image (media_type={data.get('media_type')})"
                     )
                 image_url = data.get("hdurl") or data.get("url")
-                filename = f"apod_{data.get('date', today.strftime('%Y-%m-%d'))}.jpg"
+                filename = f"apod_{data.get('date', today_str)}.jpg"
 
             elif provider == "wikimedia_potd":
                 url = (
                     "https://en.wikipedia.org/api/rest_v1/feed/featured/"
                     f"{today.strftime('%Y/%m/%d')}"
                 )
-                async with session.get(url, timeout=_FETCH_TIMEOUT) as resp:
+                async with session.get(
+                    url, headers=ua_headers, timeout=_FETCH_TIMEOUT
+                ) as resp:
                     if resp.status != 200:
                         raise SkillError(f"Wikimedia POTD HTTP {resp.status}")
                     data = await resp.json()
@@ -1020,7 +1186,7 @@ class SkillManager:
                 if not image_url:
                     raise SkillError("Wikimedia POTD response missing an image")
                 basename = os.path.basename(urllib.parse.urlparse(image_url).path)
-                filename = basename or f"wikimedia_potd_{today.strftime('%Y-%m-%d')}.jpg"
+                filename = basename or f"wikimedia_potd_{today_str}.jpg"
 
             elif provider == "bing_wallpaper":
                 async with session.get(
@@ -1039,20 +1205,311 @@ class SkillManager:
                     f"bing_wallpaper_{images[0].get('startdate', today.strftime('%Y%m%d'))}.jpg"
                 )
 
+            elif provider == "art_institute_chicago":
+                prefix = f"aic_{today_str}_{target_orient}_"
+                existing_id = await self._find_existing_feed_image(prefix=prefix)
+                if existing_id:
+                    return existing_id
+                seed = _daily_seed("aic", today_str, target_orient)
+                page = (seed % 50) + 1
+                params = {
+                    "q": "painting",
+                    "query[term][is_public_domain]": "true",
+                    "fields": "id,title,artist_title,image_id,thumbnail",
+                    "page": str(page),
+                    "limit": "40",
+                }
+                async with session.get(
+                    "https://api.artic.edu/api/v1/artworks/search",
+                    params=params,
+                    headers=ua_headers,
+                    timeout=_FETCH_TIMEOUT,
+                ) as resp:
+                    if resp.status != 200:
+                        raise SkillError(
+                            f"Art Institute of Chicago HTTP {resp.status}"
+                        )
+                    data = await resp.json()
+                items = [
+                    a for a in (data.get("data") or []) if a.get("image_id")
+                ]
+                if not items and page != 1:
+                    params["page"] = "1"
+                    async with session.get(
+                        "https://api.artic.edu/api/v1/artworks/search",
+                        params=params,
+                        headers=ua_headers,
+                        timeout=_FETCH_TIMEOUT,
+                    ) as resp:
+                        if resp.status != 200:
+                            raise SkillError(
+                                f"Art Institute of Chicago HTTP {resp.status}"
+                            )
+                        data = await resp.json()
+                    items = [
+                        a for a in (data.get("data") or []) if a.get("image_id")
+                    ]
+                if not items:
+                    raise SkillError(
+                        "Art Institute of Chicago returned no public-domain artworks"
+                    )
+                matched = []
+                for item in items:
+                    thumb = item.get("thumbnail") or {}
+                    w = thumb.get("width") or 0
+                    h = thumb.get("height") or 0
+                    if w >= 400 and h >= 400 and _matches_orientation(
+                        w, h, target_orient
+                    ):
+                        matched.append(item)
+                pool = matched or items
+                picked = pool[seed % len(pool)]
+                iiif_base = (
+                    (data.get("config") or {}).get("iiif_url")
+                    or "https://www.artic.edu/iiif/2"
+                ).rstrip("/")
+                image_url = (
+                    f"{iiif_base}/{picked['image_id']}/full/1686,/0/default.jpg"
+                )
+                filename = f"{prefix}{picked.get('id', picked['image_id'])}.jpg"
+
+            elif provider == "met_museum":
+                prefix = f"met_{today_str}_{target_orient}_"
+                existing_id = await self._find_existing_feed_image(prefix=prefix)
+                if existing_id:
+                    return existing_id
+                seed = _daily_seed("met", today_str, target_orient)
+                offset = (seed % 8) * 100
+                search_url = (
+                    "https://collectionapi.metmuseum.org/public/collection/v1.1/search"
+                )
+                params = {
+                    "isHighlight": "true",
+                    "hasImages": "true",
+                    "q": "painting",
+                    "offset": str(offset),
+                    "limit": "100",
+                }
+                async with session.get(
+                    search_url,
+                    params=params,
+                    headers=ua_headers,
+                    timeout=_FETCH_TIMEOUT,
+                ) as resp:
+                    if resp.status != 200:
+                        raise SkillError(f"Met Museum search HTTP {resp.status}")
+                    data = await resp.json()
+                object_ids = data.get("objectIDs") or []
+                if not object_ids and offset != 0:
+                    params["offset"] = "0"
+                    async with session.get(
+                        search_url,
+                        params=params,
+                        headers=ua_headers,
+                        timeout=_FETCH_TIMEOUT,
+                    ) as resp:
+                        if resp.status != 200:
+                            raise SkillError(
+                                f"Met Museum search HTTP {resp.status}"
+                            )
+                        data = await resp.json()
+                    object_ids = data.get("objectIDs") or []
+                if not object_ids:
+                    raise SkillError("Met Museum search returned no artworks")
+
+                chosen_obj: dict[str, Any] | None = None
+                fallback_obj: dict[str, Any] | None = None
+                start_idx = seed % len(object_ids)
+                max_probes = min(10, len(object_ids))
+                for step in range(max_probes):
+                    oid = object_ids[(start_idx + step) % len(object_ids)]
+                    obj_url = (
+                        "https://collectionapi.metmuseum.org/public/collection/v1/"
+                        f"objects/{oid}"
+                    )
+                    async with session.get(
+                        obj_url, headers=ua_headers, timeout=_FETCH_TIMEOUT
+                    ) as resp:
+                        if resp.status != 200:
+                            continue
+                        obj = await resp.json()
+                    img_src = obj.get("primaryImage") or obj.get(
+                        "primaryImageSmall"
+                    )
+                    if not obj.get("isPublicDomain") or not img_src:
+                        continue
+                    if fallback_obj is None:
+                        fallback_obj = obj
+                    dims = _met_object_dimensions(obj)
+                    if dims is not None and _matches_orientation(
+                        dims[0], dims[1], target_orient
+                    ):
+                        chosen_obj = obj
+                        break
+                picked_obj = chosen_obj or fallback_obj
+                if not picked_obj:
+                    raise SkillError(
+                        "Met Museum returned no public-domain images in daily candidates"
+                    )
+                image_url = picked_obj.get("primaryImage") or picked_obj.get(
+                    "primaryImageSmall"
+                )
+                filename = f"{prefix}{picked_obj.get('objectID', 'artwork')}.jpg"
+
+            elif provider == "cleveland_museum":
+                prefix = f"cleveland_{today_str}_{target_orient}_"
+                existing_id = await self._find_existing_feed_image(prefix=prefix)
+                if existing_id:
+                    return existing_id
+                seed = _daily_seed("cleveland", today_str, target_orient)
+                skip = (seed % 80) * 40
+                base_url = (
+                    "https://openaccess-api.clevelandart.org/api/artworks/"
+                )
+                params = {
+                    "cc0": "1",
+                    "has_image": "1",
+                    "type": "Painting",
+                    "limit": "40",
+                    "skip": str(skip),
+                }
+                async with session.get(
+                    base_url,
+                    params=params,
+                    headers=ua_headers,
+                    timeout=_FETCH_TIMEOUT,
+                ) as resp:
+                    if resp.status != 200:
+                        raise SkillError(
+                            f"Cleveland Museum HTTP {resp.status}"
+                        )
+                    data = await resp.json()
+                items = data.get("data") or []
+                if not items and skip != 0:
+                    params["skip"] = "0"
+                    async with session.get(
+                        base_url,
+                        params=params,
+                        headers=ua_headers,
+                        timeout=_FETCH_TIMEOUT,
+                    ) as resp:
+                        if resp.status != 200:
+                            raise SkillError(
+                                f"Cleveland Museum HTTP {resp.status}"
+                            )
+                        data = await resp.json()
+                    items = data.get("data") or []
+
+                all_candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                oriented_candidates: list[
+                    tuple[dict[str, Any], dict[str, Any]]
+                ] = []
+                for item in items:
+                    images_obj = item.get("images") or {}
+                    variant = images_obj.get("print") or images_obj.get("web")
+                    if not isinstance(variant, dict) or not variant.get("url"):
+                        continue
+                    all_candidates.append((item, variant))
+                    try:
+                        w = float(variant.get("width") or 0)
+                        h = float(variant.get("height") or 0)
+                    except (TypeError, ValueError):
+                        w = h = 0.0
+                    if w > 0 and h > 0 and _matches_orientation(
+                        w, h, target_orient
+                    ):
+                        oriented_candidates.append((item, variant))
+                pool = oriented_candidates or all_candidates
+                if not pool:
+                    raise SkillError(
+                        "Cleveland Museum of Art returned no CC0 images"
+                    )
+                picked_item, picked_variant = pool[seed % len(pool)]
+                image_url = picked_variant["url"]
+                filename = f"{prefix}{picked_item.get('id', 'artwork')}.jpg"
+
+            elif provider == "unsplash":
+                access_key = str(
+                    skill.config.get("unsplash_access_key") or ""
+                ).strip()
+                if not access_key:
+                    raise SkillError(
+                        "Unsplash feed requires an unsplash_access_key"
+                    )
+                query = str(skill.config.get("unsplash_query") or "").strip()
+                slug = _slug_for_filename(query)
+                prefix = (
+                    f"unsplash_{today_str}_{target_orient}"
+                    f"{f'_{slug}' if slug else ''}_"
+                )
+                existing_id = await self._find_existing_feed_image(prefix=prefix)
+                if existing_id:
+                    return existing_id
+                params = {"orientation": target_orient}
+                if query:
+                    params["query"] = query
+                headers = {
+                    **ua_headers,
+                    "Authorization": f"Client-ID {access_key}",
+                    "Accept-Version": "v1",
+                }
+                async with session.get(
+                    "https://api.unsplash.com/photos/random",
+                    params=params,
+                    headers=headers,
+                    timeout=_FETCH_TIMEOUT,
+                ) as resp:
+                    if resp.status != 200:
+                        raise SkillError(f"Unsplash HTTP {resp.status}")
+                    data = await resp.json()
+                urls = data.get("urls") or {}
+                raw_url = urls.get("raw")
+                if raw_url:
+                    sep = "&" if "?" in raw_url else "?"
+                    image_url = f"{raw_url}{sep}w=2000&fm=jpg&q=85"
+                else:
+                    image_url = urls.get("full") or urls.get("regular")
+                if not image_url:
+                    raise SkillError("Unsplash response missing photo URL")
+                photo_id = _slug_for_filename(str(data.get("id") or "photo"))
+                filename = f"{prefix}{photo_id or 'photo'}.jpg"
+
+            elif provider == "nasa_earth_observatory":
+                async with session.get(
+                    "https://earthobservatory.nasa.gov/feeds/image-of-the-day.rss",
+                    headers=ua_headers,
+                    timeout=_FETCH_TIMEOUT,
+                ) as resp:
+                    if resp.status != 200:
+                        raise SkillError(
+                            f"NASA Earth Observatory HTTP {resp.status}"
+                        )
+                    rss_text = await resp.text()
+                image_url = _extract_nasa_eo_image_url(rss_text)
+                if not image_url:
+                    raise SkillError(
+                        "NASA Earth Observatory RSS feed missing an image"
+                    )
+                basename = os.path.basename(
+                    urllib.parse.urlparse(image_url).path
+                )
+                filename = (
+                    f"nasa_eo_{today_str}_{basename}"
+                    if basename
+                    else f"nasa_eo_{today_str}.jpg"
+                )
+
             else:
                 raise SkillError(f"Unknown feed_provider: {provider!r}")
 
             # Reuse today's feed image if already saved in the Image of the Day album
-            existing_images = await self._library.async_list_images()
-            for img in existing_images:
-                albums = img.get("albums") if isinstance(img, dict) else getattr(img, "albums", [])
-                img_filename = img.get("filename") if isinstance(img, dict) else getattr(img, "filename", None)
-                if _IMAGE_OTD_ALBUM in (albums or []) and img_filename == filename:
-                    image_id = img.get("image_id") if isinstance(img, dict) else getattr(img, "image_id", None)
-                    if image_id:
-                        return image_id
+            existing_id = await self._find_existing_feed_image(filename=filename)
+            if existing_id:
+                return existing_id
 
-            async with session.get(image_url, timeout=_DOWNLOAD_TIMEOUT) as resp:
+            async with session.get(
+                image_url, headers=ua_headers, timeout=_DOWNLOAD_TIMEOUT
+            ) as resp:
                 if resp.status != 200:
                     raise SkillError(f"HTTP {resp.status} downloading image")
                 image_bytes = await resp.read()
@@ -1120,7 +1577,7 @@ class SkillManager:
             raise SkillError(f"Skill '{skill_id}' not found")
 
         if skill.content_mode == "image_feed":
-            image_id = await self._async_fetch_image_feed(skill)
+            image_id = await self._async_fetch_image_feed(skill, entry)
             return {"kind": "image_id", "image_id": image_id}
         if skill.content_mode == "image_album":
             image_id = await self._async_pick_image_album(skill, entry)

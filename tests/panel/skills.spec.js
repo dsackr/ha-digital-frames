@@ -355,8 +355,36 @@ test.describe('Skills ("Daily Content" tab)', () => {
       expect(await fieldDisplay(page, 'xotd-row-theme')).toBe('none');
       expect(await fieldDisplay(page, 'xotd-row-drop_cap')).toBe('none');
 
+      const feedOptions = await page.evaluate(() => {
+        const sel = document.getElementById('panel').shadowRoot.getElementById('xotd-field-feed_provider');
+        return Array.from(sel.options).map(o => o.value);
+      });
+      expect(feedOptions).toEqual([
+        'nasa_apod',
+        'wikimedia_potd',
+        'bing_wallpaper',
+        'art_institute_chicago',
+        'met_museum',
+        'cleveland_museum',
+        'unsplash',
+        'nasa_earth_observatory',
+      ]);
+
       await setFieldValue(page, 'xotd-field-feed_provider', 'nasa_apod');
       expect(await fieldDisplay(page, 'xotd-row-nasa_api_key')).toBe('visible');
+      expect(await fieldDisplay(page, 'xotd-row-unsplash_access_key')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-unsplash_query')).toBe('none');
+
+      await setFieldValue(page, 'xotd-field-feed_provider', 'unsplash');
+      expect(await fieldDisplay(page, 'xotd-row-nasa_api_key')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-unsplash_access_key')).toBe('visible');
+      expect(await fieldDisplay(page, 'xotd-row-unsplash_query')).toBe('visible');
+
+      await setFieldValue(page, 'xotd-field-feed_provider', 'art_institute_chicago');
+      expect(await fieldDisplay(page, 'xotd-row-nasa_api_key')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-unsplash_access_key')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-unsplash_query')).toBe('none');
+
       await setFieldValue(page, 'xotd-field-feed_provider', 'wikimedia_potd');
       expect(await fieldDisplay(page, 'xotd-row-nasa_api_key')).toBe('none');
 
