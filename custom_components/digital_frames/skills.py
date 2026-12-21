@@ -1211,7 +1211,9 @@ class SkillManager:
                 if existing_id:
                     return existing_id
                 seed = _daily_seed("aic", today_str, target_orient)
-                page = (seed % 50) + 1
+                # AIC's search endpoint enforces a 1,000-result window
+                # (page * limit <= 1000 -> HTTP 403 above that).
+                page = (seed % 25) + 1
                 params = {
                     "q": "painting",
                     "query[term][is_public_domain]": "true",
@@ -1476,7 +1478,7 @@ class SkillManager:
 
             elif provider == "nasa_earth_observatory":
                 async with session.get(
-                    "https://earthobservatory.nasa.gov/feeds/image-of-the-day.rss",
+                    "https://science.nasa.gov/feed/earth-observatory/image-of-the-day",
                     headers=ua_headers,
                     timeout=_FETCH_TIMEOUT,
                 ) as resp:

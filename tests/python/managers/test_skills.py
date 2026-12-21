@@ -431,6 +431,15 @@ async def test_image_feed_art_institute_chicago_orientation_aware_and_dedup(
     assert fake_library.uploads[0]["raw"] == b"aic-portrait-jpeg"
     assert "_landscape_22.jpg" in fake_library.uploads[1]["filename"]
     assert fake_library.uploads[1]["raw"] == b"aic-landscape-jpeg"
+    # Verify AIC search requests always stay within AIC's 1,000-result cap (page <= 25 for limit=40)
+    aic_search_calls = [
+        call for call in aioclient_mock.mock_calls
+        if "api.artic.edu/api/v1/artworks/search" in str(call[1])
+    ]
+    assert aic_search_calls
+    for call in aic_search_calls:
+        params = dict(call[1].query)
+        assert int(params["page"]) * int(params["limit"]) <= 1000
 
 
 async def test_image_feed_met_museum_v1_1_public_domain_and_orientation(
@@ -577,7 +586,7 @@ async def test_image_feed_nasa_earth_observatory_parses_malformed_xmlns_rss(
         "</item></channel></rss>"
     )
     aioclient_mock.get(
-        "https://earthobservatory.nasa.gov/feeds/image-of-the-day.rss",
+        "https://science.nasa.gov/feed/earth-observatory/image-of-the-day",
         text=rss_xml,
     )
     aioclient_mock.get(
