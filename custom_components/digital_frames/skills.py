@@ -272,6 +272,48 @@ def _met_object_dimensions(obj: dict[str, Any]) -> tuple[float, float] | None:
     return None
 
 
+_ANONYMOUS_ARTIST_LABELS = frozenset(
+    {
+        "unknown",
+        "unidentified",
+        "anonymous",
+        "netherlandish",
+        "northern italian",
+        "south german",
+        "north italian",
+        "italian",
+        "german",
+        "french",
+        "dutch",
+        "spanish",
+        "flemish",
+        "japanese",
+        "chinese",
+        "american",
+        "english",
+        "british",
+        "greek",
+        "roman",
+        "egyptian",
+        "persian",
+        "indian",
+        "korean",
+    }
+)
+
+
+def _has_named_artist(artist: str) -> bool:
+    """Return True when *artist* looks like a named creator rather than anonymous/regional."""
+    cleaned = _clean_text(artist).lower()
+    if not cleaned:
+        return False
+    if cleaned in _ANONYMOUS_ARTIST_LABELS:
+        return False
+    if cleaned.startswith(("unknown", "unidentified", "anonymous")):
+        return False
+    return True
+
+
 def _clean_text(raw: Any) -> str:
     """Strip HTML tags, unescape entities, and collapse whitespace."""
     if not raw:
@@ -1438,15 +1480,17 @@ class SkillManager:
                                 )
                     return existing_id
                 seed = _daily_seed("aic", today_str, target_orient)
-                # AIC's search endpoint enforces a 1,000-result window
-                # (page * limit <= 1000 -> HTTP 403 above that).
-                page = (seed % 25) + 1
+                # AIC's curated highlights (is_boosted=true, ~229 iconic public-domain
+                # paintings by Van Gogh, Monet, Renoir, Cassatt, Seurat, Hopper, etc.)
+                # fit cleanly inside AIC's 1,000-result search window.
+                page = (seed % 5) + 1
                 params = {
                     "q": "painting",
-                    "query[term][is_public_domain]": "true",
+                    "query[bool][must][0][term][is_public_domain]": "true",
+                    "query[bool][must][1][term][is_boosted]": "true",
                     "fields": "id,title,artist_title,artist_display,date_display,image_id,thumbnail",
                     "page": str(page),
-                    "limit": "40",
+                    "limit": "45",
                 }
                 async with session.get(
                     "https://api.artic.edu/api/v1/artworks/search",
@@ -1483,6 +1527,7 @@ class SkillManager:
                         "Art Institute of Chicago returned no public-domain artworks"
                     )
                 matched = []
+                matched_named = []
                 for item in items:
                     thumb = item.get("thumbnail") or {}
                     w = thumb.get("width") or 0
@@ -1491,7 +1536,9 @@ class SkillManager:
                         w, h, target_orient
                     ):
                         matched.append(item)
-                pool = matched or items
+                        if _has_named_artist(str(item.get("artist_title") or "")):
+                            matched_named.append(item)
+                pool = matched_named or matched or items
                 picked = pool[seed % len(pool)]
                 iiif_base = (
                     (data.get("config") or {}).get("iiif_url")
@@ -1577,6 +1624,7 @@ class SkillManager:
                     raise SkillError("Met Museum search returned no artworks")
 
                 chosen_obj: dict[str, Any] | None = None
+                oriented_fallback: dict[str, Any] | None = None
                 fallback_obj: dict[str, Any] | None = None
                 start_idx = seed % len(object_ids)
                 max_probes = min(10, len(object_ids))
@@ -1603,9 +1651,12 @@ class SkillManager:
                     if dims is not None and _matches_orientation(
                         dims[0], dims[1], target_orient
                     ):
-                        chosen_obj = obj
-                        break
-                picked_obj = chosen_obj or fallback_obj
+                        if oriented_fallback is None:
+                            oriented_fallback = obj
+                        if _has_named_artist(str(obj.get("artistDisplayName") or "")):
+                            chosen_obj = obj
+                            break
+                picked_obj = chosen_obj or oriented_fallback or fallback_obj
                 if not picked_obj:
                     raise SkillError(
                         "Met Museum returned no public-domain images in daily candidates"
@@ -1700,6 +1751,9 @@ class SkillManager:
                 oriented_candidates: list[
                     tuple[dict[str, Any], dict[str, Any]]
                 ] = []
+                oriented_named: list[
+                    tuple[dict[str, Any], dict[str, Any]]
+                ] = []
                 for item in items:
                     images_obj = item.get("images") or {}
                     variant = images_obj.get("print") or images_obj.get("web")
@@ -1715,7 +1769,16 @@ class SkillManager:
                         w, h, target_orient
                     ):
                         oriented_candidates.append((item, variant))
-                pool = oriented_candidates or all_candidates
+                        creators = item.get("creators") or []
+                        c_desc = (
+                            str(creators[0].get("description") or "")
+                            if creators and isinstance(creators[0], dict)
+                            else ""
+                        )
+                        c_name = re.sub(r"\s*\([^)]*\)\s*$", "", _clean_text(c_desc)).strip()
+                        if _has_named_artist(c_name):
+                            oriented_named.append((item, variant))
+                pool = oriented_named or oriented_candidates or all_candidates
                 if not pool:
                     raise SkillError(
                         "Cleveland Museum of Art returned no CC0 images"

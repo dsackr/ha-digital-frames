@@ -393,14 +393,23 @@ async def test_image_feed_art_institute_chicago_orientation_aware_and_dedup(
         "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
         "data": [
             {
+                "id": 99,
+                "title": "Anonymous Workshop Piece",
+                "artist_title": "Northern Italian",
+                "image_id": "img-portrait-anon",
+                "thumbnail": {"width": 1200, "height": 1800},
+            },
+            {
                 "id": 11,
                 "title": "Portrait Painting",
+                "artist_title": "Vincent van Gogh",
                 "image_id": "img-portrait-1",
                 "thumbnail": {"width": 1200, "height": 1800},
             },
             {
                 "id": 22,
                 "title": "Landscape Painting",
+                "artist_title": "Claude Monet",
                 "image_id": "img-landscape-1",
                 "thumbnail": {"width": 1800, "height": 1200},
             },
