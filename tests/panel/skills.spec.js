@@ -388,8 +388,38 @@ test.describe('Skills ("Daily Content" tab)', () => {
       await setFieldValue(page, 'xotd-field-feed_provider', 'wikimedia_potd');
       expect(await fieldDisplay(page, 'xotd-row-nasa_api_key')).toBe('none');
 
+      // Metadata info box overlay fields: hidden until overlay_enabled is checked
+      expect(await fieldDisplay(page, 'xotd-row-overlay_enabled')).toBe('visible');
+      expect(await fieldDisplay(page, 'xotd-row-overlay_position')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-overlay_style')).toBe('none');
+
+      await page.evaluate(() => {
+        const cb = document.getElementById('panel').shadowRoot.getElementById('xotd-field-overlay_enabled');
+        cb.checked = true;
+        cb.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(await fieldDisplay(page, 'xotd-row-overlay_position')).toBe('visible');
+      expect(await fieldDisplay(page, 'xotd-row-overlay_style')).toBe('visible');
+
+      const overlayMeta = await page.evaluate(() => {
+        const sr = document.getElementById('panel').shadowRoot;
+        const pos = Array.from(sr.getElementById('xotd-field-overlay_position').options).map(o => o.value);
+        const st = Array.from(sr.getElementById('xotd-field-overlay_style').options).map(o => o.value);
+        return { pos, st };
+      });
+      expect(overlayMeta.pos).toEqual([
+        'bottom_left', 'bottom_center', 'bottom_right',
+        'top_left', 'top_center', 'top_right',
+      ]);
+      expect(overlayMeta.st).toEqual([
+        'museum_placard', 'shadow_box', 'solid_light', 'solid_dark',
+      ]);
+
       await setFieldValue(page, 'xotd-field-content_mode', 'image_album');
       expect(await fieldDisplay(page, 'xotd-row-feed_provider')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-overlay_enabled')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-overlay_position')).toBe('none');
+      expect(await fieldDisplay(page, 'xotd-row-overlay_style')).toBe('none');
       expect(await fieldDisplay(page, 'xotd-row-album')).toBe('visible');
     } finally {
       await mock.stop();

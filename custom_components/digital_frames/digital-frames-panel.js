@@ -12897,7 +12897,8 @@
         const extra = prov === 'unsplash' && String(cfg.unsplash_query || '').trim()
           ? ` · ${String(cfg.unsplash_query).trim()}`
           : '';
-        subLabel = `Feed: ${this._esc(provLabel)}${this._esc(extra)}`;
+        const overlayBadge = cfg.overlay_enabled ? ' · Info box' : '';
+        subLabel = `Feed: ${this._esc(provLabel)}${this._esc(extra)}${overlayBadge}`;
       } else if (skill.content_mode === 'newspaper') {
         const paper = cfg.paper_name || 'The Daily Frame';
         const topics = String(cfg.topics || '').trim();
@@ -13423,17 +13424,58 @@
         {
           name: 'nasa_api_key', type: 'string', label: 'NASA API Key (optional)', required: false,
           placeholder: 'Leave blank to use DEMO_KEY',
-          show_if: { field: 'feed_provider', equals: 'nasa_apod' },
+          show_if: [
+            { field: 'content_mode', equals: 'image_feed' },
+            { field: 'feed_provider', equals: 'nasa_apod' },
+          ],
         },
         {
           name: 'unsplash_access_key', type: 'string', label: 'Unsplash Access Key', required: true,
           placeholder: 'Free Access Key from unsplash.com/developers',
-          show_if: { field: 'feed_provider', equals: 'unsplash' },
+          show_if: [
+            { field: 'content_mode', equals: 'image_feed' },
+            { field: 'feed_provider', equals: 'unsplash' },
+          ],
         },
         {
           name: 'unsplash_query', type: 'string', label: 'Unsplash Topic / Search (optional)', required: false,
           placeholder: 'e.g. nature, architecture, mountains',
-          show_if: { field: 'feed_provider', equals: 'unsplash' },
+          show_if: [
+            { field: 'content_mode', equals: 'image_feed' },
+            { field: 'feed_provider', equals: 'unsplash' },
+          ],
+        },
+        {
+          name: 'overlay_enabled', type: 'boolean', label: 'Show Metadata Info Box Overlay (title, date, artist/source)', default: false,
+          show_if: { field: 'content_mode', equals: 'image_feed' },
+        },
+        {
+          name: 'overlay_position', type: 'select', label: 'Info Box Placement', default: 'bottom_left',
+          show_if: [
+            { field: 'content_mode', equals: 'image_feed' },
+            { field: 'overlay_enabled', equals: true },
+          ],
+          options: [
+            { value: 'bottom_left', label: 'Bottom Left' },
+            { value: 'bottom_center', label: 'Bottom Center' },
+            { value: 'bottom_right', label: 'Bottom Right' },
+            { value: 'top_left', label: 'Top Left' },
+            { value: 'top_center', label: 'Top Center' },
+            { value: 'top_right', label: 'Top Right' },
+          ],
+        },
+        {
+          name: 'overlay_style', type: 'select', label: 'Info Box Style', default: 'museum_placard',
+          show_if: [
+            { field: 'content_mode', equals: 'image_feed' },
+            { field: 'overlay_enabled', equals: true },
+          ],
+          options: [
+            { value: 'museum_placard', label: 'Museum Placard' },
+            { value: 'shadow_box', label: 'Shadow Box (Translucent Overlay)' },
+            { value: 'solid_light', label: 'Bold Text on Solid Light' },
+            { value: 'solid_dark', label: 'Bold Text on Solid Dark' },
+          ],
         },
         {
           name: 'album', type: 'select', label: 'Album',
@@ -13551,6 +13593,12 @@
       const isNewspaperMode = (mode) => mode === 'newspaper';
       const isTextMode = (mode) => !isImageMode(mode) && !isAgendaMode(mode) && !isNewspaperMode(mode);
 
+      const matchesShowIf = (cond, values) => {
+        if (!cond) return true;
+        if (Array.isArray(cond)) return cond.every(c => values[c.field] === c.equals);
+        return values[cond.field] === cond.equals;
+      };
+
       const updateConditionalRows = () => {
         const values = {};
         for (const [name, el] of Object.entries(fieldEls)) values[name] = this._getFieldValue(fieldsByName[name], el);
@@ -13562,7 +13610,7 @@
         for (const field of allFields) {
           if (!field.show_if) continue;
           const row = this.shadowRoot.getElementById(`xotd-row-${field.name}`);
-          if (row) row.style.display = values[field.show_if.field] === field.show_if.equals ? 'block' : 'none';
+          if (row) row.style.display = matchesShowIf(field.show_if, values) ? 'block' : 'none';
         }
       };
 
@@ -13649,7 +13697,7 @@
         // from a previously-selected mode never leaks into the payload.
         if (isImageMode(contentMode)) {
           for (const field of imageFields) {
-            const visible = !field.show_if || values[field.show_if.field] === field.show_if.equals;
+            const visible = matchesShowIf(field.show_if, values);
             if (!visible) continue;
             const val = values[field.name];
             if (field.required && !val) {

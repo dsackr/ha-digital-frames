@@ -38,6 +38,7 @@ Day" mapped to five frames in one scene could show five different jokes.
 from __future__ import annotations
 
 import asyncio
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import json
@@ -62,11 +63,20 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     ADDONS_DIRNAME,
+    CONF_COLOR_PIPELINE,
+    DEFAULT_COLOR_PIPELINE,
     DOMAIN,
     SIGNAL_SKILLS_UPDATED,
     XOTD_RENDERER_RELATIVE_PATH,
     AGENDA_RENDERER_RELATIVE_PATH,
     NEWSPAPER_RENDERER_RELATIVE_PATH,
+)
+from .image_overlay import (
+    DEFAULT_OVERLAY_POSITION,
+    DEFAULT_OVERLAY_STYLE,
+    OVERLAY_POSITIONS,
+    OVERLAY_STYLES,
+    compose_feed_image_with_overlay,
 )
 from .panel_codec import panel_codec_for_resolution
 
@@ -135,6 +145,17 @@ _NASA_EO_FEED_URL = URL(
     "https://science.nasa.gov/feed/?science_org=19791%2C22453",
     encoded=True,
 )
+_FEED_PROVIDER_LABELS: dict[str, str] = {
+    "nasa_apod": "NASA APOD",
+    "wikimedia_potd": "Wikimedia Commons",
+    "bing_wallpaper": "Bing Daily",
+    "art_institute_chicago": "Art Institute of Chicago",
+    "met_museum": "The Met Museum",
+    "cleveland_museum": "Cleveland Museum of Art",
+    "unsplash": "Unsplash",
+    "nasa_earth_observatory": "NASA Earth Observatory",
+}
+_FEED_METADATA_MAX_ENTRIES = 100
 _IMAGE_OTD_ALBUM = "Image of the Day"
 
 _SCRIPT_CACHE_TTL = 3600  # seconds -- the renderer script changes far less often than the pack catalog
@@ -251,8 +272,16 @@ def _met_object_dimensions(obj: dict[str, Any]) -> tuple[float, float] | None:
     return None
 
 
-def _extract_nasa_eo_image_url(rss_text: str) -> str | None:
-    """Extract the hero image URL from NASA Earth Observatory's IOTD RSS feed.
+def _clean_text(raw: Any) -> str:
+    """Strip HTML tags, unescape entities, and collapse whitespace."""
+    if not raw:
+        return ""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", str(raw)))
+    return " ".join(text.split())
+
+
+def _extract_nasa_eo_item(rss_text: str) -> tuple[str | None, dict[str, str]]:
+    """Extract (image_url, metadata) from NASA Earth Observatory's IOTD RSS.
 
     Uses regex extraction over ``<item>`` blocks rather than strict XML parsing
     because NASA Science's WordPress RSS template has emitted malformed
@@ -265,7 +294,7 @@ def _extract_nasa_eo_image_url(rss_text: str) -> str | None:
         r"<item\b[^>]*>(.*?)</item>", rss_text, re.DOTALL | re.IGNORECASE
     )
     if not items:
-        return None
+        return None, {}
 
     def _item_image(item_xml: str) -> str | None:
         for pattern in (
@@ -280,6 +309,27 @@ def _extract_nasa_eo_image_url(rss_text: str) -> str | None:
                     return candidate
         return None
 
+    def _item_meta(item_xml: str) -> dict[str, str]:
+        title_m = re.search(r"<title\b[^>]*>(.*?)</title>", item_xml, re.DOTALL | re.IGNORECASE)
+        title = ""
+        if title_m:
+            raw_t = re.sub(r"^\s*<!\[CDATA\[(.*?)\]\]>\s*$", r"\1", title_m.group(1), flags=re.DOTALL)
+            title = _clean_text(raw_t)
+        date_str = ""
+        pub_m = re.search(r"<pubDate\b[^>]*>(.*?)</pubDate>", item_xml, re.DOTALL | re.IGNORECASE)
+        if pub_m:
+            raw_d = _clean_text(pub_m.group(1))
+            try:
+                date_str = parsedate_to_datetime(raw_d).strftime("%Y-%m-%d")
+            except (TypeError, ValueError):
+                date_str = raw_d[:16]
+        return {
+            "title": title,
+            "date": date_str,
+            "artist": "",
+            "source": "NASA Earth Observatory",
+        }
+
     eo_items = [
         item
         for item in items
@@ -289,8 +339,14 @@ def _extract_nasa_eo_image_url(rss_text: str) -> str | None:
     for item_xml in (*eo_items, *items):
         url = _item_image(item_xml)
         if url:
-            return url
-    return None
+            return url, _item_meta(item_xml)
+    return None, {}
+
+
+def _extract_nasa_eo_image_url(rss_text: str) -> str | None:
+    """Extract only the hero image URL from NASA Earth Observatory's RSS feed."""
+    url, _meta = _extract_nasa_eo_item(rss_text)
+    return url
 
 
 def _validate_mode_config(content_mode: str, mode_config: Any) -> dict[str, Any]:
@@ -309,6 +365,14 @@ def _validate_mode_config(content_mode: str, mode_config: Any) -> dict[str, Any]
             mode_config.get("unsplash_access_key") or ""
         ).strip():
             raise SkillError("Unsplash feed requires an unsplash_access_key")
+        if "overlay_position" in mode_config and mode_config["overlay_position"]:
+            pos = str(mode_config["overlay_position"])
+            if pos not in OVERLAY_POSITIONS:
+                raise SkillError(f"Invalid overlay_position: {pos!r}")
+        if "overlay_style" in mode_config and mode_config["overlay_style"]:
+            st = str(mode_config["overlay_style"])
+            if st not in OVERLAY_STYLES:
+                raise SkillError(f"Invalid overlay_style: {st!r}")
     else:  # image_album
         if not mode_config.get("album"):
             raise SkillError("image_album mode needs an album")
@@ -377,14 +441,28 @@ class SkillManager:
         # Tracking the in-flight Task (not just its eventual result) lets
         # every caller after the first await the same render.
         self._wall_canvas_renders: dict[tuple[Any, ...], "asyncio.Task"] = {}
-        # (provider, date_str) -> in-flight feed fetch Task
+        # (provider, date_str, orient, query) -> in-flight feed fetch Task
         self._in_flight_feed_fetches: dict[tuple[str, ...], "asyncio.Task[str]"] = {}
+        # image_id -> {title, date, artist, source} for Image of the Day overlays
+        self._feed_metadata: dict[str, dict[str, str]] = {}
 
     async def async_load(self) -> None:
         stored = await self._store.async_load() or {}
         self._deleted_builtins = {
             str(x) for x in (stored.get("deleted_builtins") or []) if x
         }
+        raw_meta = stored.get("feed_metadata")
+        if isinstance(raw_meta, dict):
+            self._feed_metadata = {
+                str(k): {
+                    "title": str(v.get("title") or ""),
+                    "date": str(v.get("date") or ""),
+                    "artist": str(v.get("artist") or ""),
+                    "source": str(v.get("source") or ""),
+                }
+                for k, v in raw_meta.items()
+                if isinstance(v, dict)
+            }
         for data in stored.get("skills", []):
             try:
                 skill = Skill.from_dict(data)
@@ -426,10 +504,14 @@ class SkillManager:
             await self._async_persist()
 
     async def _async_persist(self) -> None:
+        if len(self._feed_metadata) > _FEED_METADATA_MAX_ENTRIES:
+            keys = list(self._feed_metadata.keys())[-_FEED_METADATA_MAX_ENTRIES:]
+            self._feed_metadata = {k: self._feed_metadata[k] for k in keys}
         await self._store.async_save(
             {
                 "skills": [skill.to_dict() for skill in self._skills.values()],
                 "deleted_builtins": sorted(self._deleted_builtins),
+                "feed_metadata": self._feed_metadata,
             }
         )
 
@@ -1180,14 +1262,38 @@ class SkillManager:
         self._in_flight_feed_fetches[key] = task
         return await task
 
+    async def _async_record_feed_metadata(
+        self, image_id: str, metadata: dict[str, str]
+    ) -> None:
+        """Cache & persist Image of the Day metadata for *image_id*."""
+        cleaned = {
+            "title": _clean_text(metadata.get("title")),
+            "date": _clean_text(metadata.get("date")),
+            "artist": _clean_text(metadata.get("artist")),
+            "source": _clean_text(metadata.get("source")),
+        }
+        if not any(cleaned.values()):
+            return
+        if self._feed_metadata.get(image_id) == cleaned:
+            return
+        self._feed_metadata[image_id] = cleaned
+        await self._async_persist()
+
     async def _async_fetch_image_feed_uncached(
         self, skill: Skill, *, target_orient: str = "portrait"
     ) -> str:
         provider = skill.config.get("feed_provider")
+        need_meta = bool(skill.config.get("overlay_enabled"))
         session = async_get_clientsession(self.hass)
         today = dt_util.now()
         today_str = today.strftime("%Y-%m-%d")
         ua_headers = {"User-Agent": _FEED_USER_AGENT}
+        metadata: dict[str, str] = {
+            "title": "",
+            "date": today_str,
+            "artist": "",
+            "source": _FEED_PROVIDER_LABELS.get(str(provider), str(provider or "")),
+        }
 
         try:
             if provider == "nasa_apod":
@@ -1205,7 +1311,14 @@ class SkillManager:
                         f"Today's APOD is not an image (media_type={data.get('media_type')})"
                     )
                 image_url = data.get("hdurl") or data.get("url")
-                filename = f"apod_{data.get('date', today_str)}.jpg"
+                apod_date = str(data.get("date") or today_str)
+                filename = f"apod_{apod_date}.jpg"
+                metadata = {
+                    "title": _clean_text(data.get("title")),
+                    "date": apod_date,
+                    "artist": _clean_text(data.get("copyright")),
+                    "source": "NASA APOD",
+                }
 
             elif provider == "wikimedia_potd":
                 url = (
@@ -1218,12 +1331,27 @@ class SkillManager:
                     if resp.status != 200:
                         raise SkillError(f"Wikimedia POTD HTTP {resp.status}")
                     data = await resp.json()
-                image = (data.get("image") or {}).get("image") or {}
+                image_block = data.get("image") or {}
+                image = image_block.get("image") or {}
                 image_url = image.get("source")
                 if not image_url:
                     raise SkillError("Wikimedia POTD response missing an image")
                 basename = os.path.basename(urllib.parse.urlparse(image_url).path)
                 filename = basename or f"wikimedia_potd_{today_str}.jpg"
+                raw_title = _clean_text(
+                    (image_block.get("description") or {}).get("text")
+                    or image_block.get("title")
+                )
+                if raw_title.startswith("File:"):
+                    raw_title = os.path.splitext(raw_title[5:])[0].replace("_", " ")
+                metadata = {
+                    "title": raw_title,
+                    "date": today_str,
+                    "artist": _clean_text(
+                        (image_block.get("artist") or {}).get("text")
+                    ),
+                    "source": "Wikimedia Commons",
+                }
 
             elif provider == "bing_wallpaper":
                 async with session.get(
@@ -1237,15 +1365,38 @@ class SkillManager:
                 images = data.get("images") or []
                 if not images:
                     raise SkillError("Bing wallpaper response had no images")
-                image_url = f"https://www.bing.com{images[0]['url']}"
-                filename = (
-                    f"bing_wallpaper_{images[0].get('startdate', today.strftime('%Y%m%d'))}.jpg"
+                img0 = images[0]
+                image_url = f"https://www.bing.com{img0['url']}"
+                raw_sd = str(img0.get("startdate") or today.strftime("%Y%m%d"))
+                filename = f"bing_wallpaper_{raw_sd}.jpg"
+                bing_date = (
+                    f"{raw_sd[:4]}-{raw_sd[4:6]}-{raw_sd[6:8]}"
+                    if len(raw_sd) == 8 and raw_sd.isdigit()
+                    else today_str
                 )
+                raw_copy = _clean_text(img0.get("copyright"))
+                credit_m = re.search(r"\(([^)]+)\)\s*$", raw_copy)
+                bing_artist = (
+                    credit_m.group(1).lstrip("©").strip()
+                    if credit_m
+                    else ""
+                )
+                bing_title = _clean_text(img0.get("title")) or (
+                    raw_copy[: credit_m.start()].strip() if credit_m else raw_copy
+                )
+                metadata = {
+                    "title": bing_title,
+                    "date": bing_date,
+                    "artist": bing_artist,
+                    "source": "Bing Daily",
+                }
 
             elif provider == "art_institute_chicago":
                 prefix = f"aic_{today_str}_{target_orient}_"
                 existing_id = await self._find_existing_feed_image(prefix=prefix)
-                if existing_id:
+                if existing_id and (
+                    not need_meta or existing_id in self._feed_metadata
+                ):
                     return existing_id
                 seed = _daily_seed("aic", today_str, target_orient)
                 # AIC's search endpoint enforces a 1,000-result window
@@ -1254,7 +1405,7 @@ class SkillManager:
                 params = {
                     "q": "painting",
                     "query[term][is_public_domain]": "true",
-                    "fields": "id,title,artist_title,image_id,thumbnail",
+                    "fields": "id,title,artist_title,date_display,image_id,thumbnail",
                     "page": str(page),
                     "limit": "40",
                 }
@@ -1311,11 +1462,22 @@ class SkillManager:
                     f"{iiif_base}/{picked['image_id']}/full/1686,/0/default.jpg"
                 )
                 filename = f"{prefix}{picked.get('id', picked['image_id'])}.jpg"
+                metadata = {
+                    "title": _clean_text(picked.get("title")),
+                    "date": _clean_text(picked.get("date_display")),
+                    "artist": _clean_text(picked.get("artist_title")),
+                    "source": "Art Institute of Chicago",
+                }
+                if existing_id:
+                    await self._async_record_feed_metadata(existing_id, metadata)
+                    return existing_id
 
             elif provider == "met_museum":
                 prefix = f"met_{today_str}_{target_orient}_"
                 existing_id = await self._find_existing_feed_image(prefix=prefix)
-                if existing_id:
+                if existing_id and (
+                    not need_meta or existing_id in self._feed_metadata
+                ):
                     return existing_id
                 seed = _daily_seed("met", today_str, target_orient)
                 offset = (seed % 8) * 100
@@ -1394,11 +1556,22 @@ class SkillManager:
                     "primaryImageSmall"
                 )
                 filename = f"{prefix}{picked_obj.get('objectID', 'artwork')}.jpg"
+                metadata = {
+                    "title": _clean_text(picked_obj.get("title")),
+                    "date": _clean_text(picked_obj.get("objectDate")),
+                    "artist": _clean_text(picked_obj.get("artistDisplayName")),
+                    "source": "The Met Museum",
+                }
+                if existing_id:
+                    await self._async_record_feed_metadata(existing_id, metadata)
+                    return existing_id
 
             elif provider == "cleveland_museum":
                 prefix = f"cleveland_{today_str}_{target_orient}_"
                 existing_id = await self._find_existing_feed_image(prefix=prefix)
-                if existing_id:
+                if existing_id and (
+                    not need_meta or existing_id in self._feed_metadata
+                ):
                     return existing_id
                 seed = _daily_seed("cleveland", today_str, target_orient)
                 skip = (seed % 80) * 40
@@ -1466,6 +1639,20 @@ class SkillManager:
                 picked_item, picked_variant = pool[seed % len(pool)]
                 image_url = picked_variant["url"]
                 filename = f"{prefix}{picked_item.get('id', 'artwork')}.jpg"
+                creators = picked_item.get("creators") or []
+                artist_name = ""
+                if creators and isinstance(creators[0], dict):
+                    raw_creator = _clean_text(creators[0].get("description"))
+                    artist_name = re.sub(r"\s*\([^)]*\)\s*$", "", raw_creator).strip() or raw_creator
+                metadata = {
+                    "title": _clean_text(picked_item.get("title")),
+                    "date": _clean_text(picked_item.get("creation_date")),
+                    "artist": artist_name,
+                    "source": "Cleveland Museum of Art",
+                }
+                if existing_id:
+                    await self._async_record_feed_metadata(existing_id, metadata)
+                    return existing_id
 
             elif provider == "unsplash":
                 access_key = str(
@@ -1512,6 +1699,17 @@ class SkillManager:
                     raise SkillError("Unsplash response missing photo URL")
                 photo_id = _slug_for_filename(str(data.get("id") or "photo"))
                 filename = f"{prefix}{photo_id or 'photo'}.jpg"
+                raw_desc = _clean_text(
+                    data.get("description") or data.get("alt_description")
+                )
+                if raw_desc and raw_desc[0].islower():
+                    raw_desc = raw_desc[0].upper() + raw_desc[1:]
+                metadata = {
+                    "title": raw_desc,
+                    "date": str(data.get("created_at") or "")[:10] or today_str,
+                    "artist": _clean_text((data.get("user") or {}).get("name")),
+                    "source": "Unsplash",
+                }
 
             elif provider == "nasa_earth_observatory":
                 async with session.get(
@@ -1524,7 +1722,7 @@ class SkillManager:
                             f"NASA Earth Observatory HTTP {resp.status}"
                         )
                     rss_text = await resp.text()
-                image_url = _extract_nasa_eo_image_url(rss_text)
+                image_url, eo_meta = _extract_nasa_eo_item(rss_text)
                 if not image_url:
                     raise SkillError(
                         "NASA Earth Observatory RSS feed missing an image"
@@ -1537,6 +1735,12 @@ class SkillManager:
                     if basename
                     else f"nasa_eo_{today_str}.jpg"
                 )
+                metadata = {
+                    "title": eo_meta.get("title") or "",
+                    "date": eo_meta.get("date") or today_str,
+                    "artist": eo_meta.get("artist") or "",
+                    "source": "NASA Earth Observatory",
+                }
 
             else:
                 raise SkillError(f"Unknown feed_provider: {provider!r}")
@@ -1544,6 +1748,7 @@ class SkillManager:
             # Reuse today's feed image if already saved in the Image of the Day album
             existing_id = await self._find_existing_feed_image(filename=filename)
             if existing_id:
+                await self._async_record_feed_metadata(existing_id, metadata)
                 return existing_id
 
             download_headers = (
@@ -1566,9 +1771,13 @@ class SkillManager:
         record = await self._library.async_upload(
             filename, image_bytes, albums=[_IMAGE_OTD_ALBUM]
         )
-        if isinstance(record, dict):
-            return record["image_id"]
-        return getattr(record, "image_id")
+        image_id = (
+            record["image_id"]
+            if isinstance(record, dict)
+            else getattr(record, "image_id")
+        )
+        await self._async_record_feed_metadata(image_id, metadata)
+        return image_id
 
     async def _async_pick_image_album(self, skill: Skill, entry: "ConfigEntry") -> str:
         album = skill.config.get("album")
@@ -1607,6 +1816,64 @@ class SkillManager:
         picked = random.choice(candidates)
         return picked.image_id if hasattr(picked, "image_id") else picked["image_id"]
 
+    async def _async_render_image_feed_with_overlay(
+        self, skill: Skill, image_id: str, entry: "ConfigEntry"
+    ) -> dict[str, Any]:
+        """Compose a fetched Image of the Day with its metadata info box for *entry*."""
+        from .helpers import render_spec_for_hass_entry  # noqa: PLC0415
+        from .panel_codec import panel_codec_for_entry  # noqa: PLC0415
+
+        try:
+            raw_bytes, _mime = await self._library.async_get_original(image_id)
+        except Exception as err:  # noqa: BLE001
+            raise SkillError(
+                f"Could not read original image '{image_id}' for overlay: {err}"
+            ) from err
+
+        provider = str(skill.config.get("feed_provider") or "")
+        today_str = dt_util.now().strftime("%Y-%m-%d")
+        metadata = self._feed_metadata.get(image_id) or {
+            "title": "",
+            "date": today_str,
+            "artist": "",
+            "source": _FEED_PROVIDER_LABELS.get(provider, provider),
+        }
+
+        position = str(
+            skill.config.get("overlay_position") or DEFAULT_OVERLAY_POSITION
+        )
+        style = str(skill.config.get("overlay_style") or DEFAULT_OVERLAY_STYLE)
+        spec = render_spec_for_hass_entry(self.hass, entry)
+        try:
+            codec_id = panel_codec_for_entry(entry).id
+        except ValueError:
+            codec_id = None
+        color_pipeline = entry.options.get(
+            CONF_COLOR_PIPELINE, DEFAULT_COLOR_PIPELINE
+        )
+
+        try:
+            wire_bytes, preview_png = await self.hass.async_add_executor_job(
+                lambda: compose_feed_image_with_overlay(
+                    raw_bytes,
+                    spec.width,
+                    spec.height,
+                    spec.rotation,
+                    spec.locked,
+                    metadata,
+                    position=position,
+                    style=style,
+                    codec_id=codec_id,
+                    color_pipeline=color_pipeline,
+                )
+            )
+        except Exception as err:  # noqa: BLE001
+            raise SkillError(
+                f"Could not render metadata overlay for '{skill.name}': {err}"
+            ) from err
+
+        return {"kind": "bin", "bytes": wire_bytes, "preview": preview_png}
+
     async def async_render_for_entry(
         self, skill_id: str, entry: "ConfigEntry"
     ) -> dict[str, Any]:
@@ -1625,7 +1892,11 @@ class SkillManager:
 
         if skill.content_mode == "image_feed":
             image_id = await self._async_fetch_image_feed(skill, entry)
-            return {"kind": "image_id", "image_id": image_id}
+            if not bool(skill.config.get("overlay_enabled")):
+                return {"kind": "image_id", "image_id": image_id}
+            return await self._async_render_image_feed_with_overlay(
+                skill, image_id, entry
+            )
         if skill.content_mode == "image_album":
             image_id = await self._async_pick_image_album(skill, entry)
             return {"kind": "image_id", "image_id": image_id}

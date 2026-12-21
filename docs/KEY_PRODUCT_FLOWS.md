@@ -1360,12 +1360,14 @@ handle both dictionary-style and string-style calendar event start/end times
 to support different HA versions. Both paths use
 `text_skill_payload_for_codec` for Spectra vs Meural JPEG.
 Image modes resolve to a library image_id (feeds upload the fetched photo
-into the library first, reusing the existing image if already downloaded for today or currently fetching in-flight; orientation-aware feeds — Art Institute of Chicago, The Met Museum, Cleveland Museum of Art, and Unsplash — match the target frame's effective portrait/landscape orientation and deduplicate per orientation per day) and use the normal library codec path.
+into the library first, reusing the existing image if already downloaded for today or currently fetching in-flight; orientation-aware feeds — Art Institute of Chicago, The Met Museum, Cleveland Museum of Art, and Unsplash — match the target frame's effective portrait/landscape orientation and deduplicate per orientation per day) and use the normal library codec path. When an `image_feed` skill enables the optional **Metadata Info Box Overlay** (`overlay_enabled`), `SkillManager._async_render_image_feed_with_overlay` composes a compact placard (title, artist/date, source) onto the frame's exact post-crop composition canvas via `image_overlay.compose_feed_image_with_overlay` — supporting 6 placements (`bottom_left`, `bottom_center`, `bottom_right`, `top_left`, `top_center`, `top_right`) and 4 styles (`museum_placard`, `shadow_box`, `solid_light`, `solid_dark`) — then encodes for Spectra 6, Meural JPEG, or Samsung PNG while keeping the stored library copy clean.
 - **Entry points**: `skills.py` (`SkillManager.async_save_skill` /
   `async_render_for_entry` / `_async_render_text` / `_async_render_agenda` /
   `_async_fetch_image_feed` / `_async_fetch_image_feed_uncached` /
+  `_async_render_image_feed_with_overlay` / `_async_record_feed_metadata` /
   `_target_orientation_for_entry` / `_find_existing_feed_image` /
-  `_extract_nasa_eo_image_url` / `_async_pick_image_album`), `ai_enhancer.py`
+  `_extract_nasa_eo_item` / `_extract_nasa_eo_image_url` / `_async_pick_image_album`),
+  `image_overlay.py` (`render_metadata_overlay`, `compose_feed_image_with_overlay`), `ai_enhancer.py`
   (`async_generate_ai_enhanced_image`, `build_ai_prompt`, `has_ai_image_service`),
   `const.py` (`AGENDA_RENDERER_PINNED_BASE`),
   `panel_codec.py` (`text_skill_payload_for_codec`),
@@ -1425,8 +1427,13 @@ into the library first, reusing the existing image if already downloaded for tod
   text-skill bin never falls through to raw Spectra bytes, a rotation-locked
   Spectra frame with a malformed renderer bin raises `SkillError` instead of
   silently sending the un-rotated bin),
+  `tests/python/unit/test_image_overlay.py` (all 6 corner/edge placements, all
+  4 visual styles — museum placard, translucent shadow box, solid light, solid
+  dark — long title wrapping, empty metadata no-op, and Spectra 6 / Meural JPEG
+  / Samsung PNG composition with rotation),
   `tests/panel/skills.spec.js` (widget modal conditional fields for all 8
-  `image_feed` providers including NASA API key and Unsplash access key/query),
+  `image_feed` providers including NASA API key, Unsplash access key/query, and
+  Metadata Info Box overlay toggle, 6 placements, and 4 styles),
   `tests/python/managers/test_live_quick_setup.py` (daily schedule create,
   on_demand_only, missing skill),
   `tests/python/managers/test_scenes.py` (bin renders thread their

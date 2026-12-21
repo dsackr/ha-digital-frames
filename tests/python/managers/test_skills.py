@@ -64,6 +64,12 @@ class _FakeLibrary:
         self.images.append(record)
         return record
 
+    async def async_get_original(self, image_id):
+        for up in self.uploads:
+            if up["image_id"] == image_id:
+                return up["raw"], "image/png"
+        raise KeyError(image_id)
+
 
 class _FakeProcess:
     def __init__(self, returncode=0, stdout=b"rendered ok", stderr=b"", hang=False):
@@ -610,6 +616,78 @@ async def test_image_feed_nasa_earth_observatory_parses_malformed_xmlns_rss(
     assert len(fake_library.uploads) == 1
     assert fake_library.uploads[0]["filename"].endswith("_earth.jpg")
     assert fake_library.uploads[0]["raw"] == b"nasa-eo-jpeg"
+
+
+async def test_image_feed_metadata_overlay_validation_and_bin_render(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
+):
+    import io
+    from PIL import Image
+
+    await skill_manager.async_load()
+    with pytest.raises(SkillError, match="overlay_position"):
+        await skill_manager.async_save_skill(
+            "Bad Pos",
+            "image_feed",
+            {"feed_provider": "art_institute_chicago", "overlay_enabled": True, "overlay_position": "middle_nowhere"},
+        )
+    with pytest.raises(SkillError, match="overlay_style"):
+        await skill_manager.async_save_skill(
+            "Bad Style",
+            "image_feed",
+            {"feed_provider": "art_institute_chicago", "overlay_enabled": True, "overlay_style": "comic_sans"},
+        )
+
+    entry = make_frame_entry(entry_id="e_ov", width=1200, height=1600, size="13.3")
+    entry.add_to_hass(hass)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (600, 800), (40, 120, 180)).save(buf, format="JPEG")
+    real_jpeg = buf.getvalue()
+
+    aioclient_mock.get(
+        "https://api.artic.edu/api/v1/artworks/search",
+        json={
+            "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
+            "data": [
+                {
+                    "id": 77,
+                    "title": "The Bedroom",
+                    "artist_title": "Vincent van Gogh",
+                    "date_display": "1889",
+                    "image_id": "bedroom-id",
+                    "thumbnail": {"width": 1200, "height": 1600},
+                }
+            ],
+        },
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/bedroom-id/full/1686,/0/default.jpg",
+        content=real_jpeg,
+    )
+
+    created = await skill_manager.async_save_skill(
+        "AIC Placard",
+        "image_feed",
+        {
+            "feed_provider": "art_institute_chicago",
+            "overlay_enabled": True,
+            "overlay_position": "bottom_right",
+            "overlay_style": "museum_placard",
+        },
+    )
+    res = await skill_manager.async_render_for_entry(created["skill_id"], entry)
+    assert res["kind"] == "bin"
+    assert len(res["bytes"]) == 960_000
+    assert res["preview"].startswith(b"\x89PNG")
+    # Clean original image was still stored in library, and metadata persisted
+    assert len(fake_library.uploads) == 1
+    img_id = fake_library.uploads[0]["image_id"]
+    meta = skill_manager._feed_metadata[img_id]
+    assert meta["title"] == "The Bedroom"
+    assert meta["artist"] == "Vincent van Gogh"
+    assert meta["date"] == "1889"
+    assert meta["source"] == "Art Institute of Chicago"
 
 
 # ---------------------------------------------------------------------------
