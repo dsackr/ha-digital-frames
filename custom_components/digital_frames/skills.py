@@ -1194,13 +1194,13 @@ class SkillManager:
         spec = render_spec_for_hass_entry(self.hass, entry)
         return "portrait" if spec.height >= spec.width else "landscape"
 
-    async def _find_existing_feed_image(
+    async def _find_existing_feed_image_record(
         self,
         *,
         filename: str | None = None,
         prefix: str | None = None,
-    ) -> str | None:
-        """Return an existing Image of the Day library image_id matching *filename* or *prefix*."""
+    ) -> tuple[str, str] | None:
+        """Return ``(image_id, filename)`` for an existing Image of the Day match."""
         existing_images = await self._library.async_list_images()
         for img in existing_images:
             albums = (
@@ -1227,8 +1227,20 @@ class SkillManager:
                     else getattr(img, "image_id", None)
                 )
                 if image_id:
-                    return image_id
+                    return (image_id, img_filename)
         return None
+
+    async def _find_existing_feed_image(
+        self,
+        *,
+        filename: str | None = None,
+        prefix: str | None = None,
+    ) -> str | None:
+        """Return an existing Image of the Day library image_id matching *filename* or *prefix*."""
+        found = await self._find_existing_feed_image_record(
+            filename=filename, prefix=prefix
+        )
+        return found[0] if found else None
 
     async def _async_fetch_image_feed(
         self, skill: Skill, entry: "ConfigEntry | None" = None
@@ -1393,10 +1405,37 @@ class SkillManager:
 
             elif provider == "art_institute_chicago":
                 prefix = f"aic_{today_str}_{target_orient}_"
-                existing_id = await self._find_existing_feed_image(prefix=prefix)
-                if existing_id and (
-                    not need_meta or existing_id in self._feed_metadata
-                ):
+                existing = await self._find_existing_feed_image_record(prefix=prefix)
+                if existing:
+                    existing_id, existing_fn = existing
+                    if not need_meta or existing_id in self._feed_metadata:
+                        return existing_id
+                    # Backfill metadata for the EXACT already-saved artwork ID
+                    # rather than re-running search (whose ranking can shift).
+                    art_id_str = os.path.splitext(existing_fn[len(prefix):])[0]
+                    if art_id_str.isdigit():
+                        async with session.get(
+                            f"https://api.artic.edu/api/v1/artworks/{art_id_str}",
+                            params={"fields": "id,title,artist_title,artist_display,date_display"},
+                            headers=ua_headers,
+                            timeout=_FETCH_TIMEOUT,
+                        ) as resp:
+                            if resp.status == 200:
+                                art_data = (await resp.json()).get("data") or {}
+                                artist_disp = _clean_text(
+                                    str(art_data.get("artist_display") or "").splitlines()[0]
+                                    if art_data.get("artist_display")
+                                    else ""
+                                )
+                                await self._async_record_feed_metadata(
+                                    existing_id,
+                                    {
+                                        "title": _clean_text(art_data.get("title")),
+                                        "date": _clean_text(art_data.get("date_display")),
+                                        "artist": _clean_text(art_data.get("artist_title")) or artist_disp,
+                                        "source": "Art Institute of Chicago",
+                                    },
+                                )
                     return existing_id
                 seed = _daily_seed("aic", today_str, target_orient)
                 # AIC's search endpoint enforces a 1,000-result window
@@ -1405,7 +1444,7 @@ class SkillManager:
                 params = {
                     "q": "painting",
                     "query[term][is_public_domain]": "true",
-                    "fields": "id,title,artist_title,date_display,image_id,thumbnail",
+                    "fields": "id,title,artist_title,artist_display,date_display,image_id,thumbnail",
                     "page": str(page),
                     "limit": "40",
                 }
@@ -1462,22 +1501,41 @@ class SkillManager:
                     f"{iiif_base}/{picked['image_id']}/full/1686,/0/default.jpg"
                 )
                 filename = f"{prefix}{picked.get('id', picked['image_id'])}.jpg"
+                raw_disp = str(picked.get("artist_display") or "")
+                first_disp = _clean_text(raw_disp.splitlines()[0]) if raw_disp else ""
                 metadata = {
                     "title": _clean_text(picked.get("title")),
                     "date": _clean_text(picked.get("date_display")),
-                    "artist": _clean_text(picked.get("artist_title")),
+                    "artist": _clean_text(picked.get("artist_title")) or first_disp,
                     "source": "Art Institute of Chicago",
                 }
-                if existing_id:
-                    await self._async_record_feed_metadata(existing_id, metadata)
-                    return existing_id
 
             elif provider == "met_museum":
                 prefix = f"met_{today_str}_{target_orient}_"
-                existing_id = await self._find_existing_feed_image(prefix=prefix)
-                if existing_id and (
-                    not need_meta or existing_id in self._feed_metadata
-                ):
+                existing = await self._find_existing_feed_image_record(prefix=prefix)
+                if existing:
+                    existing_id, existing_fn = existing
+                    if not need_meta or existing_id in self._feed_metadata:
+                        return existing_id
+                    oid_str = os.path.splitext(existing_fn[len(prefix):])[0]
+                    if oid_str.isdigit():
+                        async with session.get(
+                            f"https://collectionapi.metmuseum.org/public/collection/v1/objects/{oid_str}",
+                            headers=ua_headers,
+                            timeout=_FETCH_TIMEOUT,
+                        ) as resp:
+                            if resp.status == 200:
+                                obj = await resp.json()
+                                await self._async_record_feed_metadata(
+                                    existing_id,
+                                    {
+                                        "title": _clean_text(obj.get("title")),
+                                        "date": _clean_text(obj.get("objectDate")),
+                                        "artist": _clean_text(obj.get("artistDisplayName"))
+                                        or _clean_text(obj.get("culture")),
+                                        "source": "The Met Museum",
+                                    },
+                                )
                     return existing_id
                 seed = _daily_seed("met", today_str, target_orient)
                 offset = (seed % 8) * 100
@@ -1559,19 +1617,45 @@ class SkillManager:
                 metadata = {
                     "title": _clean_text(picked_obj.get("title")),
                     "date": _clean_text(picked_obj.get("objectDate")),
-                    "artist": _clean_text(picked_obj.get("artistDisplayName")),
+                    "artist": _clean_text(picked_obj.get("artistDisplayName"))
+                    or _clean_text(picked_obj.get("culture")),
                     "source": "The Met Museum",
                 }
-                if existing_id:
-                    await self._async_record_feed_metadata(existing_id, metadata)
-                    return existing_id
 
             elif provider == "cleveland_museum":
                 prefix = f"cleveland_{today_str}_{target_orient}_"
-                existing_id = await self._find_existing_feed_image(prefix=prefix)
-                if existing_id and (
-                    not need_meta or existing_id in self._feed_metadata
-                ):
+                existing = await self._find_existing_feed_image_record(prefix=prefix)
+                if existing:
+                    existing_id, existing_fn = existing
+                    if not need_meta or existing_id in self._feed_metadata:
+                        return existing_id
+                    cid_str = os.path.splitext(existing_fn[len(prefix):])[0]
+                    if cid_str.isdigit():
+                        async with session.get(
+                            f"https://openaccess-api.clevelandart.org/api/artworks/{cid_str}",
+                            headers=ua_headers,
+                            timeout=_FETCH_TIMEOUT,
+                        ) as resp:
+                            if resp.status == 200:
+                                art_data = (await resp.json()).get("data") or {}
+                                creators = art_data.get("creators") or []
+                                artist_name = ""
+                                if creators and isinstance(creators[0], dict):
+                                    raw_creator = _clean_text(creators[0].get("description"))
+                                    artist_name = re.sub(r"\s*\([^)]*\)\s*$", "", raw_creator).strip() or raw_creator
+                                if not artist_name:
+                                    culture = art_data.get("culture") or []
+                                    if isinstance(culture, list) and culture:
+                                        artist_name = _clean_text(culture[0])
+                                await self._async_record_feed_metadata(
+                                    existing_id,
+                                    {
+                                        "title": _clean_text(art_data.get("title")),
+                                        "date": _clean_text(art_data.get("creation_date")),
+                                        "artist": artist_name,
+                                        "source": "Cleveland Museum of Art",
+                                    },
+                                )
                     return existing_id
                 seed = _daily_seed("cleveland", today_str, target_orient)
                 skip = (seed % 80) * 40
@@ -1644,15 +1728,16 @@ class SkillManager:
                 if creators and isinstance(creators[0], dict):
                     raw_creator = _clean_text(creators[0].get("description"))
                     artist_name = re.sub(r"\s*\([^)]*\)\s*$", "", raw_creator).strip() or raw_creator
+                if not artist_name:
+                    culture = picked_item.get("culture") or []
+                    if isinstance(culture, list) and culture:
+                        artist_name = _clean_text(culture[0])
                 metadata = {
                     "title": _clean_text(picked_item.get("title")),
                     "date": _clean_text(picked_item.get("creation_date")),
                     "artist": artist_name,
                     "source": "Cleveland Museum of Art",
                 }
-                if existing_id:
-                    await self._async_record_feed_metadata(existing_id, metadata)
-                    return existing_id
 
             elif provider == "unsplash":
                 access_key = str(

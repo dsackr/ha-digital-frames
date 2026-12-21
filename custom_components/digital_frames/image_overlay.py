@@ -233,14 +233,15 @@ def render_metadata_overlay(
     line_gap = max(4, int(min_dim * 0.006))
     section_gap = max(6, int(min_dim * 0.009))
 
-    title_size = max(15, int(min_dim * 0.024))
-    meta_size = max(12, int(min_dim * 0.018))
-    source_size = max(10, int(min_dim * 0.014))
+    title_size = max(16, int(min_dim * 0.026))
+    meta_size = max(14, int(min_dim * 0.021))
+    source_size = max(12, int(min_dim * 0.016))
 
     is_museum = st == "museum_placard"
     title_font = _load_font("serif_bold" if is_museum else "sans_bold", title_size)
-    meta_font = _load_font("serif_italic" if is_museum else "sans_regular", meta_size)
-    source_font = _load_font("serif_regular" if is_museum else "sans_bold", source_size)
+    # Avoid thin italic strokes on 6-color e-ink -- regular serif/sans stays solid.
+    meta_font = _load_font("serif_regular" if is_museum else "sans_regular", meta_size)
+    source_font = _load_font("serif_bold" if is_museum else "sans_bold", source_size)
 
     is_center = pos.endswith("_center")
     max_box_w = min(
@@ -317,7 +318,10 @@ def render_metadata_overlay(
     border_w = max(1, int(min_dim * 0.002))
 
     if st == "museum_placard":
-        # Gallery-wall ivory placard with outer dark hairline + inner warm gold rule.
+        # Classic museum wall placard tuned for 6-color Spectra 6 e-ink:
+        # pure white card, solid black double hairline border, and pure black
+        # serif typography so every line snaps cleanly with zero gray/gold
+        # dithering wash-out.
         draw.rectangle(
             [
                 box_x + shadow_off,
@@ -325,15 +329,15 @@ def render_metadata_overlay(
                 box_x + box_w + shadow_off,
                 box_y + box_h + shadow_off,
             ],
-            fill=(0, 0, 0, 95),
+            fill=(0, 0, 0, 120),
         )
         draw.rectangle(
             [box_x, box_y, box_x + box_w, box_y + box_h],
-            fill=(250, 248, 242, 255),
-            outline=(40, 36, 32, 255),
+            fill=(255, 255, 255, 255),
+            outline=(0, 0, 0, 255),
             width=max(2, border_w),
         )
-        inset = max(4, int(min_dim * 0.006))
+        inset = max(5, int(min_dim * 0.006))
         if box_w > 2 * inset + 10 and box_h > 2 * inset + 10:
             draw.rectangle(
                 [
@@ -342,17 +346,17 @@ def render_metadata_overlay(
                     box_x + box_w - inset,
                     box_y + box_h - inset,
                 ],
-                outline=(184, 150, 74, 255),
+                outline=(0, 0, 0, 255),
                 width=max(1, border_w // 2),
             )
         colors = {
-            "title": (20, 18, 16, 255),
-            "byline": (60, 54, 48, 255),
-            "source": (122, 98, 46, 255),
+            "title": (0, 0, 0, 255),
+            "byline": (0, 0, 0, 255),
+            "source": (0, 0, 0, 255),
         }
 
     elif st == "shadow_box":
-        # Translucent dark glass overlay with soft drop shadow and subtle light rim.
+        # Translucent dark glass overlay with soft drop shadow and crisp white text.
         draw.rounded_rectangle(
             [
                 box_x + shadow_off,
@@ -361,19 +365,19 @@ def render_metadata_overlay(
                 box_y + box_h + shadow_off,
             ],
             radius=radius,
-            fill=(0, 0, 0, 115),
+            fill=(0, 0, 0, 125),
         )
         draw.rounded_rectangle(
             [box_x, box_y, box_x + box_w, box_y + box_h],
             radius=radius,
-            fill=(16, 20, 26, 200),
-            outline=(255, 255, 255, 95),
+            fill=(12, 16, 20, 215),
+            outline=(255, 255, 255, 160),
             width=max(1, border_w),
         )
         colors = {
             "title": (255, 255, 255, 255),
-            "byline": (226, 232, 240, 255),
-            "source": (184, 196, 210, 255),
+            "byline": (255, 255, 255, 255),
+            "source": (240, 240, 240, 255),
         }
 
     elif st == "solid_light":
@@ -385,18 +389,18 @@ def render_metadata_overlay(
                 box_x + box_w + shadow_off,
                 box_y + box_h + shadow_off,
             ],
-            fill=(0, 0, 0, 110),
+            fill=(0, 0, 0, 120),
         )
         draw.rectangle(
             [box_x, box_y, box_x + box_w, box_y + box_h],
             fill=(255, 255, 255, 255),
-            outline=(18, 18, 18, 255),
+            outline=(0, 0, 0, 255),
             width=max(2, border_w),
         )
         colors = {
             "title": (0, 0, 0, 255),
-            "byline": (36, 36, 36, 255),
-            "source": (80, 80, 80, 255),
+            "byline": (0, 0, 0, 255),
+            "source": (0, 0, 0, 255),
         }
 
     else:  # solid_dark
@@ -408,18 +412,18 @@ def render_metadata_overlay(
                 box_x + box_w + shadow_off,
                 box_y + box_h + shadow_off,
             ],
-            fill=(0, 0, 0, 130),
+            fill=(0, 0, 0, 140),
         )
         draw.rectangle(
             [box_x, box_y, box_x + box_w, box_y + box_h],
-            fill=(16, 18, 20, 255),
-            outline=(240, 240, 240, 255),
+            fill=(0, 0, 0, 255),
+            outline=(255, 255, 255, 255),
             width=max(2, border_w),
         )
         colors = {
             "title": (255, 255, 255, 255),
-            "byline": (228, 228, 228, 255),
-            "source": (188, 188, 188, 255),
+            "byline": (255, 255, 255, 255),
+            "source": (255, 255, 255, 255),
         }
 
     # Draw text lines inside the box.

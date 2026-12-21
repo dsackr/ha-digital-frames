@@ -85,8 +85,9 @@ def test_render_metadata_overlay_all_four_styles_distinct(style):
         # Solid near-black background present
         assert any(r < 25 and g < 25 and b < 25 for r, g, b in pixels)
     elif style == "museum_placard":
-        # Warm ivory card + gold accent border present
-        assert any(r > 240 and g > 235 and b > 225 for r, g, b in pixels)
+        # Pure white placard + crisp black double hairline border & text (Spectra 6 safe)
+        assert any(r > 245 and g > 245 and b > 245 for r, g, b in pixels)
+        assert any(r < 15 and g < 15 and b < 15 for r, g, b in pixels)
     elif style == "shadow_box":
         # Translucent dark tint over bright green keeps a subtle green component
         assert any(r < 40 and 40 <= g <= 80 and b < 55 for r, g, b in pixels)

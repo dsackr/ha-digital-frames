@@ -690,6 +690,59 @@ async def test_image_feed_metadata_overlay_validation_and_bin_render(
     assert meta["source"] == "Art Institute of Chicago"
 
 
+async def test_image_feed_overlay_backfills_exact_artwork_id_for_existing_aic_image(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
+):
+    import io
+    from PIL import Image
+    from homeassistant.util import dt as dt_util
+
+    entry = make_frame_entry(entry_id="e_bf", width=1200, height=1600, size="13.3")
+    entry.add_to_hass(hass)
+    today_str = dt_util.now().strftime("%Y-%m-%d")
+
+    buf = io.BytesIO()
+    Image.new("RGB", (600, 800), (80, 60, 40)).save(buf, format="JPEG")
+    existing = await fake_library.async_upload(
+        f"aic_{today_str}_portrait_36495.jpg",
+        buf.getvalue(),
+        albums=["Image of the Day"],
+    )
+
+    # Exact artwork lookup endpoint (NOT search) must be used for backfill
+    aioclient_mock.get(
+        "https://api.artic.edu/api/v1/artworks/36495",
+        json={
+            "data": {
+                "id": 36495,
+                "title": "Liberation of Saint Peter from Prison",
+                "artist_title": "Netherlandish",
+                "artist_display": "Netherlandish",
+                "date_display": "c. 1600",
+            }
+        },
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "AIC Backfill",
+        "image_feed",
+        {
+            "feed_provider": "art_institute_chicago",
+            "overlay_enabled": True,
+            "overlay_position": "bottom_left",
+            "overlay_style": "museum_placard",
+        },
+    )
+    res = await skill_manager.async_render_for_entry(created["skill_id"], entry)
+    assert res["kind"] == "bin"
+    assert len(fake_library.uploads) == 1
+    meta = skill_manager._feed_metadata[existing["image_id"]]
+    assert meta["title"] == "Liberation of Saint Peter from Prison"
+    assert meta["artist"] == "Netherlandish"
+    assert meta["date"] == "c. 1600"
+
+
 # ---------------------------------------------------------------------------
 # Rendering: text modes (subprocess faked, see _FakeProcess)
 # ---------------------------------------------------------------------------
