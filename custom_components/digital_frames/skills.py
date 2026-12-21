@@ -54,6 +54,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from yarl import URL
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
@@ -114,6 +115,25 @@ _ORIENTATION_AWARE_FEED_PROVIDERS = frozenset(
 _FEED_USER_AGENT = (
     "ha-digital-frames/1.0 (Home Assistant; "
     "https://github.com/dsackr/ha-digital-frames)"
+)
+# Art Institute of Chicago's IIIF image CDN sits behind Cloudflare WAF, which
+# returns HTTP 403 to non-browser User-Agent strings on /iiif/2/*. Include
+# AIC-User-Agent per AIC's API guidelines alongside a standard browser UA.
+_AIC_IIIF_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "AIC-User-Agent": _FEED_USER_AGENT,
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Referer": "https://www.artic.edu/",
+}
+# NASA Earth Observatory redirects to this WordPress feed with an encoded comma
+# (%2C); passing a pre-encoded yarl.URL prevents aiohttp from decoding %2C to
+# ',' and triggering WordPress's canonical 301 redirect loop.
+_NASA_EO_FEED_URL = URL(
+    "https://science.nasa.gov/feed/?science_org=19791%2C22453",
+    encoded=True,
 )
 _IMAGE_OTD_ALBUM = "Image of the Day"
 
@@ -1478,7 +1498,7 @@ class SkillManager:
 
             elif provider == "nasa_earth_observatory":
                 async with session.get(
-                    "https://science.nasa.gov/feed/earth-observatory/image-of-the-day",
+                    _NASA_EO_FEED_URL,
                     headers=ua_headers,
                     timeout=_FETCH_TIMEOUT,
                 ) as resp:
@@ -1509,8 +1529,13 @@ class SkillManager:
             if existing_id:
                 return existing_id
 
+            download_headers = (
+                _AIC_IIIF_HEADERS
+                if provider == "art_institute_chicago"
+                else ua_headers
+            )
             async with session.get(
-                image_url, headers=ua_headers, timeout=_DOWNLOAD_TIMEOUT
+                image_url, headers=download_headers, timeout=_DOWNLOAD_TIMEOUT
             ) as resp:
                 if resp.status != 200:
                     raise SkillError(f"HTTP {resp.status} downloading image")

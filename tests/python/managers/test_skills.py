@@ -586,7 +586,7 @@ async def test_image_feed_nasa_earth_observatory_parses_malformed_xmlns_rss(
         "</item></channel></rss>"
     )
     aioclient_mock.get(
-        "https://science.nasa.gov/feed/earth-observatory/image-of-the-day",
+        "https://science.nasa.gov/feed/?science_org=19791%2C22453",
         text=rss_xml,
     )
     aioclient_mock.get(
