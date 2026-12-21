@@ -576,12 +576,19 @@ async def test_image_feed_nasa_earth_observatory_parses_malformed_xmlns_rss(
     entry = make_frame_entry(entry_id="e_eo")
     entry.add_to_hass(hass)
 
-    # Mirrors NASA Science's live WordPress RSS feed (missing space before xmlns:media
-    # and HTML-escaped &amp; inside the hero <img src>).
+    # Mirrors NASA Science's live WordPress RSS feed (missing space before xmlns:media,
+    # non-Earth-Observatory LRO post interleaved at index 0, and HTML-escaped &amp;).
     rss_xml = (
         '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" '
         'xmlns:apod="https://science.nasa.gov/apod/"xmlns:media="http://search.yahoo.com/mrss/">'
-        "<channel><item><title>Blue Planet</title>"
+        "<channel>"
+        "<item><title>LRO Fuel Chart</title>"
+        "<link>https://science.nasa.gov/missions/lro/fuel/</link>"
+        '<description><![CDATA[<img src="https://assets.science.nasa.gov/lro/chart.png" />]]></description>'
+        "</item>"
+        "<item><title>Blue Planet</title>"
+        "<link>https://science.nasa.gov/earth/earth-observatory/a-gold-view-of-the-blue-planet/</link>"
+        "<category><![CDATA[Earth Observatory]]></category>"
         '<description><![CDATA[<img src="https://assets.science.nasa.gov/eo/earth.jpg?w=2000&amp;h=1998&amp;fit=clip" />]]></description>'
         "</item></channel></rss>"
     )

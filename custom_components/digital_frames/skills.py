@@ -254,25 +254,42 @@ def _met_object_dimensions(obj: dict[str, Any]) -> tuple[float, float] | None:
 def _extract_nasa_eo_image_url(rss_text: str) -> str | None:
     """Extract the hero image URL from NASA Earth Observatory's IOTD RSS feed.
 
-    Uses regex extraction over the first ``<item>`` rather than strict XML
-    parsing because NASA Science's WordPress RSS template has emitted malformed
+    Uses regex extraction over ``<item>`` blocks rather than strict XML parsing
+    because NASA Science's WordPress RSS template has emitted malformed
     namespace attributes (missing whitespace between ``xmlns:*`` declarations).
+    Prefers the first item tagged ``Earth Observatory`` (or linked under
+    ``/earth-observatory/``) because NASA's combined ``science_org`` feed also
+    interleaves non-Earth-Observatory posts (e.g. LRO mission graphs).
     """
-    match = re.search(r"<item\b[^>]*>(.*?)</item>", rss_text, re.DOTALL | re.IGNORECASE)
-    if not match:
+    items = re.findall(
+        r"<item\b[^>]*>(.*?)</item>", rss_text, re.DOTALL | re.IGNORECASE
+    )
+    if not items:
         return None
-    item_xml = match.group(1)
 
-    for pattern in (
-        r"<enclosure\b[^>]*\burl=[\"']([^\"']+)[\"']",
-        r"<media:content\b[^>]*\burl=[\"']([^\"']+)[\"']",
-        r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"']",
-    ):
-        url_match = re.search(pattern, item_xml, re.IGNORECASE)
-        if url_match:
-            candidate = html.unescape(url_match.group(1)).strip()
-            if candidate.startswith(("http://", "https://")):
-                return candidate
+    def _item_image(item_xml: str) -> str | None:
+        for pattern in (
+            r"<enclosure\b[^>]*\burl=[\"']([^\"']+)[\"']",
+            r"<media:content\b[^>]*\burl=[\"']([^\"']+)[\"']",
+            r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"']",
+        ):
+            url_match = re.search(pattern, item_xml, re.IGNORECASE)
+            if url_match:
+                candidate = html.unescape(url_match.group(1)).strip()
+                if candidate.startswith(("http://", "https://")):
+                    return candidate
+        return None
+
+    eo_items = [
+        item
+        for item in items
+        if "/earth-observatory/" in item.lower()
+        or "earth observatory" in item.lower()
+    ]
+    for item_xml in (*eo_items, *items):
+        url = _item_image(item_xml)
+        if url:
+            return url
     return None
 
 
@@ -1534,8 +1551,11 @@ class SkillManager:
                 if provider == "art_institute_chicago"
                 else ua_headers
             )
+            download_url: Any = (
+                URL(image_url, encoded=True) if "%" in image_url else image_url
+            )
             async with session.get(
-                image_url, headers=download_headers, timeout=_DOWNLOAD_TIMEOUT
+                download_url, headers=download_headers, timeout=_DOWNLOAD_TIMEOUT
             ) as resp:
                 if resp.status != 200:
                     raise SkillError(f"HTTP {resp.status} downloading image")
