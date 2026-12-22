@@ -118,7 +118,9 @@ def test_render_metadata_overlay_handles_long_title_wrapping():
 def test_compose_feed_image_with_overlay_spectra_and_rgb_codecs():
     raw = _solid_image_bytes(1000, 1400, (40, 120, 200))
 
-    # 13.3" Spectra 6 (1200x1600 -> 960,000 bytes) with 180 deg rotation
+    # 13.3" Spectra 6 (1200x1600 -> 960,000 bytes) with 180 deg rotation:
+    # wire bytes are rotated 180 deg for the inverted frame, while the UI
+    # preview stays viewer-upright (placard remains in bottom-left, not top-right).
     bin_13, prev_13 = compose_feed_image_with_overlay(
         raw,
         1200,
@@ -133,6 +135,14 @@ def test_compose_feed_image_with_overlay_spectra_and_rgb_codecs():
     )
     assert len(bin_13) == 960_000
     assert prev_13.startswith(b"\x89PNG")
+    prev_img = Image.open(io.BytesIO(prev_13)).convert("RGB")
+    pw, ph = prev_img.size
+    # Bottom-left corner of upright preview has the white museum placard;
+    # top-right corner remains the blue background.
+    bl_pixels = list(prev_img.crop((0, int(ph * 0.75), int(pw * 0.45), ph)).getdata())
+    tr_pixels = list(prev_img.crop((int(pw * 0.55), 0, pw, int(ph * 0.25))).getdata())
+    assert any(r > 200 and g > 200 and b > 200 for r, g, b in bl_pixels)
+    assert not any(r > 200 and g > 200 and b > 200 for r, g, b in tr_pixels)
 
     # 31.5" Spectra 6 split-8-bands (1440x2560 -> 2,304,000 bytes)
     bin_31, prev_31 = compose_feed_image_with_overlay(

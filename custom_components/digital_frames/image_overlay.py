@@ -481,29 +481,32 @@ def compose_feed_image_with_overlay(
     image = _resize_cover_centered(image, width, height)
 
     if codec_id in (CODEC_JPEG_Q90, CODEC_PNG):
-        image = render_metadata_overlay(
+        upright = render_metadata_overlay(
             image, metadata, position=position, style=style
         )
-        if rotation:
-            image = image.rotate(rotation, expand=True)
+        wire_img = upright.rotate(rotation, expand=True) if rotation else upright
         buf = io.BytesIO()
         if codec_id == CODEC_JPEG_Q90:
-            image.save(buf, format="JPEG", quality=90, optimize=True)
+            wire_img.save(buf, format="JPEG", quality=90, optimize=True)
         else:
-            image.save(buf, format="PNG", optimize=True)
-        return buf.getvalue(), _encode_preview_png(image)
+            wire_img.save(buf, format="PNG", optimize=True)
+        # Keep UI preview viewer-upright even when the physical frame is rotated.
+        return buf.getvalue(), _encode_preview_png(upright)
 
     # Spectra 6: enhance the artwork *before* stamping the overlay so crisp
     # solid backgrounds and small typography stay razor-sharp without halos.
     image = _enhance_for_panel(image)
-    image = render_metadata_overlay(
+    upright = render_metadata_overlay(
         image, metadata, position=position, style=style
     )
-    if rotation:
-        image = image.rotate(rotation, expand=True)
+    wire_img = upright.rotate(rotation, expand=True) if rotation else upright
 
     if color_pipeline == COLOR_PIPELINE_VIVID:
-        p_image = _quantize_vivid_p(image)
+        p_image = _quantize_vivid_p(wire_img)
     else:
-        p_image = _quantize_to_spectra6_p(image)
-    return _pack_p_image_fast(p_image), _encode_preview_png(p_image.convert("RGB"))
+        p_image = _quantize_to_spectra6_p(wire_img)
+    preview_rgb = p_image.convert("RGB")
+    if rotation:
+        # Un-rotate back to viewer-upright for the HA Wall Layout / Dashboard preview.
+        preview_rgb = preview_rgb.rotate(-rotation, expand=True)
+    return _pack_p_image_fast(p_image), _encode_preview_png(preview_rgb)

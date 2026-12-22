@@ -534,7 +534,10 @@ def text_skill_payload_for_codec(
         p_image = _quantize_to_spectra6_p(image)
         spectra_bin = _pack_p_image_fast(p_image)
         try:
-            preview = _encode_preview_png(image)
+            # Keep the UI preview viewer-upright even when the wire bytes are
+            # rotated for an inverted or sideways-mounted panel.
+            preview_img = image.rotate(-rotation, expand=True) if rotation else image
+            preview = _encode_preview_png(preview_img)
         except Exception:  # noqa: BLE001
             preview = None
         return spectra_bin, preview
