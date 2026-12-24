@@ -541,6 +541,277 @@ async def test_image_feed_cleveland_museum_prefers_print_and_orientation(
     assert fake_library.uploads[0]["raw"] == b"cleveland-print-jpeg"
 
 
+def _aic_portrait_item(art_id, image_id, title):
+    return {
+        "id": art_id,
+        "title": title,
+        "artist_title": "Jean Siméon Chardin",
+        "date_display": "c. 1775",
+        "image_id": image_id,
+        "thumbnail": {"width": 1200, "height": 1800},
+    }
+
+
+def _artwork_id_from_upload(filename):
+    return filename.rsplit("_", 1)[-1].removesuffix(".jpg")
+
+
+async def test_image_feed_aic_skips_previously_shown_artworks_across_days(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock, freezer
+):
+    """Museum daily feeds must not repeat a recently shown artwork (KPF 28)."""
+    portrait = make_frame_entry(entry_id="e_p", width=1440, height=2560, size="31.5_das2")
+    portrait.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://api.artic.edu/api/v1/artworks/search",
+        json={
+            "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
+            "data": [
+                _aic_portrait_item(36495, "img-chardin", "Self-Portrait with a Visor"),
+                _aic_portrait_item(11, "img-other", "Portrait Painting"),
+            ],
+        },
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-chardin/full/1686,/0/default.jpg",
+        content=b"aic-chardin-jpeg",
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-other/full/1686,/0/default.jpg",
+        content=b"aic-other-jpeg",
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "AIC Daily", "image_feed", {"feed_provider": "art_institute_chicago"}
+    )
+
+    freezer.move_to("2026-12-22 08:00:00")
+    first = await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    first_art_id = _artwork_id_from_upload(fake_library.uploads[0]["filename"])
+
+    # Same-day fan-out still reuses the cached library image.
+    again = await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    assert again["image_id"] == first["image_id"]
+    assert len(fake_library.uploads) == 1
+
+    freezer.move_to("2026-12-24 08:00:00")
+    second = await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    second_art_id = _artwork_id_from_upload(fake_library.uploads[1]["filename"])
+
+    assert first["image_id"] != second["image_id"]
+    assert first_art_id != second_art_id
+    assert {first_art_id, second_art_id} == {"36495", "11"}
+    assert len(fake_library.uploads) == 2
+
+
+async def test_image_feed_aic_shown_history_persists_across_reload(
+    hass, fake_library, fake_scene_packs, make_frame_entry, aioclient_mock, freezer
+):
+    portrait = make_frame_entry(entry_id="e_p", width=1440, height=2560, size="31.5_das2")
+    portrait.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://api.artic.edu/api/v1/artworks/search",
+        json={
+            "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
+            "data": [
+                _aic_portrait_item(36495, "img-chardin", "Self-Portrait with a Visor"),
+                _aic_portrait_item(11, "img-other", "Portrait Painting"),
+            ],
+        },
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-chardin/full/1686,/0/default.jpg",
+        content=b"aic-chardin-jpeg",
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-other/full/1686,/0/default.jpg",
+        content=b"aic-other-jpeg",
+    )
+
+    first_manager = SkillManager(hass, fake_library, fake_scene_packs)
+    await first_manager.async_load()
+    created = await first_manager.async_save_skill(
+        "AIC Daily", "image_feed", {"feed_provider": "art_institute_chicago"}
+    )
+
+    freezer.move_to("2026-12-22 08:00:00")
+    await first_manager.async_render_for_entry(created["skill_id"], portrait)
+    first_art_id = _artwork_id_from_upload(fake_library.uploads[0]["filename"])
+    assert first_manager._feed_shown["art_institute_chicago:portrait"] == [first_art_id]
+
+    reloaded = SkillManager(hass, fake_library, fake_scene_packs)
+    await reloaded.async_load()
+    assert reloaded._feed_shown["art_institute_chicago:portrait"] == [first_art_id]
+
+    freezer.move_to("2026-12-24 08:00:00")
+    await reloaded.async_render_for_entry(created["skill_id"], portrait)
+    second_art_id = _artwork_id_from_upload(fake_library.uploads[1]["filename"])
+    assert second_art_id != first_art_id
+    assert {first_art_id, second_art_id} == {"36495", "11"}
+
+
+async def test_image_feed_aic_cycles_when_candidate_pool_exhausted(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock, freezer
+):
+    portrait = make_frame_entry(entry_id="e_p", width=1440, height=2560, size="31.5_das2")
+    portrait.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://api.artic.edu/api/v1/artworks/search",
+        json={
+            "config": {"iiif_url": "https://www.artic.edu/iiif/2"},
+            "data": [
+                _aic_portrait_item(36495, "img-chardin", "Self-Portrait with a Visor"),
+                _aic_portrait_item(11, "img-other", "Portrait Painting"),
+            ],
+        },
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-chardin/full/1686,/0/default.jpg",
+        content=b"aic-chardin-jpeg",
+    )
+    aioclient_mock.get(
+        "https://www.artic.edu/iiif/2/img-other/full/1686,/0/default.jpg",
+        content=b"aic-other-jpeg",
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "AIC Daily", "image_feed", {"feed_provider": "art_institute_chicago"}
+    )
+
+    freezer.move_to("2026-12-22 08:00:00")
+    await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    first_art_id = _artwork_id_from_upload(fake_library.uploads[0]["filename"])
+
+    freezer.move_to("2026-12-23 08:00:00")
+    await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    second_art_id = _artwork_id_from_upload(fake_library.uploads[1]["filename"])
+    assert second_art_id != first_art_id
+
+    freezer.move_to("2026-12-24 08:00:00")
+    third = await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    third_art_id = _artwork_id_from_upload(fake_library.uploads[2]["filename"])
+    assert third["kind"] == "image_id"
+    # Pool exhausted: wrap to the least-recently-shown artwork instead of erroring.
+    assert third_art_id == first_art_id
+    assert skill_manager._feed_shown["art_institute_chicago:portrait"][-1] == first_art_id
+
+
+async def test_image_feed_met_skips_previously_shown_artworks_across_days(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock, freezer
+):
+    portrait = make_frame_entry(entry_id="e_p", width=1440, height=2560, size="31.5_das2")
+    portrait.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://collectionapi.metmuseum.org/public/collection/v1.1/search",
+        json={"total": 2, "objectIDs": [101, 202]},
+    )
+    aioclient_mock.get(
+        "https://collectionapi.metmuseum.org/public/collection/v1/objects/101",
+        json={
+            "objectID": 101,
+            "isPublicDomain": True,
+            "primaryImage": "https://images.metmuseum.org/one.jpg",
+            "artistDisplayName": "Johannes Vermeer",
+            "measurements": [{"elementMeasurements": {"Width": 50.0, "Height": 80.0}}],
+        },
+    )
+    aioclient_mock.get(
+        "https://collectionapi.metmuseum.org/public/collection/v1/objects/202",
+        json={
+            "objectID": 202,
+            "isPublicDomain": True,
+            "primaryImage": "https://images.metmuseum.org/two.jpg",
+            "artistDisplayName": "Rembrandt",
+            "measurements": [{"elementMeasurements": {"Width": 50.0, "Height": 80.0}}],
+        },
+    )
+    aioclient_mock.get("https://images.metmuseum.org/one.jpg", content=b"met-one")
+    aioclient_mock.get("https://images.metmuseum.org/two.jpg", content=b"met-two")
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "Met Daily", "image_feed", {"feed_provider": "met_museum"}
+    )
+
+    freezer.move_to("2026-12-22 08:00:00")
+    await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    first_art_id = _artwork_id_from_upload(fake_library.uploads[0]["filename"])
+
+    freezer.move_to("2026-12-24 08:00:00")
+    await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    second_art_id = _artwork_id_from_upload(fake_library.uploads[1]["filename"])
+    assert first_art_id != second_art_id
+    assert {first_art_id, second_art_id} == {"101", "202"}
+
+
+async def test_image_feed_cleveland_skips_previously_shown_artworks_across_days(
+    hass, skill_manager, fake_library, make_frame_entry, aioclient_mock, freezer
+):
+    portrait = make_frame_entry(entry_id="e_p", width=1440, height=2560, size="31.5_das2")
+    portrait.add_to_hass(hass)
+
+    aioclient_mock.get(
+        "https://openaccess-api.clevelandart.org/api/artworks/",
+        json={
+            "data": [
+                {
+                    "id": 94979,
+                    "title": "Portrait Work",
+                    "creators": [{"description": "Claude Monet (French, 1840-1926)"}],
+                    "images": {
+                        "print": {
+                            "url": "https://openaccess-cdn.clevelandart.org/print.jpg",
+                            "width": "2849",
+                            "height": "3400",
+                        },
+                    },
+                },
+                {
+                    "id": 151900,
+                    "title": "Second Portrait",
+                    "creators": [{"description": "Mary Cassatt (American, 1844-1926)"}],
+                    "images": {
+                        "print": {
+                            "url": "https://openaccess-cdn.clevelandart.org/print2.jpg",
+                            "width": "2800",
+                            "height": "3400",
+                        },
+                    },
+                },
+            ]
+        },
+    )
+    aioclient_mock.get(
+        "https://openaccess-cdn.clevelandart.org/print.jpg",
+        content=b"cleveland-print-jpeg",
+    )
+    aioclient_mock.get(
+        "https://openaccess-cdn.clevelandart.org/print2.jpg",
+        content=b"cleveland-print2-jpeg",
+    )
+
+    await skill_manager.async_load()
+    created = await skill_manager.async_save_skill(
+        "Cleveland Daily", "image_feed", {"feed_provider": "cleveland_museum"}
+    )
+
+    freezer.move_to("2026-12-22 08:00:00")
+    await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    first_art_id = _artwork_id_from_upload(fake_library.uploads[0]["filename"])
+
+    freezer.move_to("2026-12-24 08:00:00")
+    await skill_manager.async_render_for_entry(created["skill_id"], portrait)
+    second_art_id = _artwork_id_from_upload(fake_library.uploads[1]["filename"])
+    assert first_art_id != second_art_id
+    assert {first_art_id, second_art_id} == {"94979", "151900"}
+
+
 async def test_image_feed_unsplash_requires_key_and_deduplicates_daily(
     hass, skill_manager, fake_library, make_frame_entry, aioclient_mock
 ):
