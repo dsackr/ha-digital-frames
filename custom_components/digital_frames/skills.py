@@ -157,6 +157,23 @@ _FEED_PROVIDER_LABELS: dict[str, str] = {
 }
 _FEED_METADATA_MAX_ENTRIES = 100
 _IMAGE_OTD_ALBUM = "Image of the Day"
+# Museum daily feeds persist recently shown artwork IDs so consecutive days
+# do not repeat until the candidate pool has been cycled. Bounded so a
+# long-running install cannot grow the store without limit.
+_FEED_SHOWN_HISTORY_MAX = 400
+_MUSEUM_FEED_PROVIDERS = frozenset(
+    {
+        "art_institute_chicago",
+        "met_museum",
+        "cleveland_museum",
+    }
+)
+_AIC_SEARCH_PAGES = 5
+_MET_SEARCH_WINDOWS = 8
+_MET_PROBES_PER_WINDOW = 10
+_CLEVELAND_SKIP_WINDOWS = 80
+_CLEVELAND_PAGE_SIZE = 40
+_CLEVELAND_WINDOW_ATTEMPTS = 5
 
 _SCRIPT_CACHE_TTL = 3600  # seconds -- the renderer script changes far less often than the pack catalog
 _CONTENT_CACHE_TTL = 1800  # seconds -- a fan-out to N frames within this window reuses one fetch
@@ -232,6 +249,101 @@ def _daily_seed(provider: str, today_str: str, orientation: str, extra: str = ""
         f"{provider}:{today_str}:{orientation}:{extra}".encode("utf-8")
     ).digest()
     return int.from_bytes(digest[:8], "big")
+
+
+def _feed_shown_key(provider: str, orientation: str) -> str:
+    """Store key for a museum feed's recently shown artwork IDs."""
+    return f"{provider}:{orientation}"
+
+
+def _artwork_id_from_filename(filename: str, prefix: str) -> str:
+    """Extract the trailing artwork ID from an Image of the Day filename."""
+    if not filename or not prefix or not filename.startswith(prefix):
+        return ""
+    return os.path.splitext(filename[len(prefix) :])[0]
+
+
+def _pick_unseen_or_lru(
+    pool: list[Any],
+    seed: int,
+    history: list[str],
+    artwork_id_of: Any,
+) -> Any | None:
+    """Pick a deterministic unseen item, or the least-recently-shown fallback.
+
+    *history* is oldest-first. When every candidate has already been shown,
+    the item whose ID appears earliest in *history* is returned so the feed
+    cycles instead of erroring or getting stuck.
+    """
+    if not pool:
+        return None
+    shown = set(history)
+    unseen = [
+        item
+        for item in pool
+        if (aid := str(artwork_id_of(item) or "")) and aid not in shown
+    ]
+    if unseen:
+        return unseen[seed % len(unseen)]
+
+    def _recency(item: Any) -> int:
+        aid = str(artwork_id_of(item) or "")
+        try:
+            return history.index(aid)
+        except ValueError:
+            return -1
+
+    return min(pool, key=_recency)
+
+
+def _aic_preferred_pool(
+    items: list[dict[str, Any]], target_orient: str
+) -> list[dict[str, Any]]:
+    """Orientation-matched AIC artworks, preferring named artists."""
+    usable = [a for a in items if a.get("image_id")]
+    matched: list[dict[str, Any]] = []
+    matched_named: list[dict[str, Any]] = []
+    for item in usable:
+        thumb = item.get("thumbnail") or {}
+        w = thumb.get("width") or 0
+        h = thumb.get("height") or 0
+        if w >= 400 and h >= 400 and _matches_orientation(w, h, target_orient):
+            matched.append(item)
+            if _has_named_artist(str(item.get("artist_title") or "")):
+                matched_named.append(item)
+    return matched_named or matched or usable
+
+
+def _cleveland_preferred_pool(
+    items: list[dict[str, Any]], target_orient: str
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """CC0 Cleveland paintings with a usable image, preferring orientation + named artist."""
+    all_candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    oriented_candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    oriented_named: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for item in items:
+        images_obj = item.get("images") or {}
+        variant = images_obj.get("print") or images_obj.get("web")
+        if not isinstance(variant, dict) or not variant.get("url"):
+            continue
+        all_candidates.append((item, variant))
+        try:
+            w = float(variant.get("width") or 0)
+            h = float(variant.get("height") or 0)
+        except (TypeError, ValueError):
+            w = h = 0.0
+        if w > 0 and h > 0 and _matches_orientation(w, h, target_orient):
+            oriented_candidates.append((item, variant))
+            creators = item.get("creators") or []
+            c_desc = (
+                str(creators[0].get("description") or "")
+                if creators and isinstance(creators[0], dict)
+                else ""
+            )
+            c_name = re.sub(r"\s*\([^)]*\)\s*$", "", _clean_text(c_desc)).strip()
+            if _has_named_artist(c_name):
+                oriented_named.append((item, variant))
+    return oriented_named or oriented_candidates or all_candidates
 
 
 def _slug_for_filename(text: str) -> str:
@@ -487,6 +599,8 @@ class SkillManager:
         self._in_flight_feed_fetches: dict[tuple[str, ...], "asyncio.Task[str]"] = {}
         # image_id -> {title, date, artist, source} for Image of the Day overlays
         self._feed_metadata: dict[str, dict[str, str]] = {}
+        # "provider:orientation" -> oldest-first artwork IDs shown by museum feeds
+        self._feed_shown: dict[str, list[str]] = {}
 
     async def async_load(self) -> None:
         stored = await self._store.async_load() or {}
@@ -505,6 +619,23 @@ class SkillManager:
                 for k, v in raw_meta.items()
                 if isinstance(v, dict)
             }
+        raw_shown = stored.get("feed_shown")
+        if isinstance(raw_shown, dict):
+            loaded_shown: dict[str, list[str]] = {}
+            for key, values in raw_shown.items():
+                if not isinstance(values, list):
+                    continue
+                cleaned_ids: list[str] = []
+                seen_ids: set[str] = set()
+                for raw_id in values:
+                    aid = str(raw_id or "").strip()
+                    if not aid or aid in seen_ids:
+                        continue
+                    seen_ids.add(aid)
+                    cleaned_ids.append(aid)
+                if cleaned_ids:
+                    loaded_shown[str(key)] = cleaned_ids[-_FEED_SHOWN_HISTORY_MAX:]
+            self._feed_shown = loaded_shown
         for data in stored.get("skills", []):
             try:
                 skill = Skill.from_dict(data)
@@ -554,6 +685,7 @@ class SkillManager:
                 "skills": [skill.to_dict() for skill in self._skills.values()],
                 "deleted_builtins": sorted(self._deleted_builtins),
                 "feed_metadata": self._feed_metadata,
+                "feed_shown": self._feed_shown,
             }
         )
 
@@ -1284,6 +1416,65 @@ class SkillManager:
         )
         return found[0] if found else None
 
+    def _shown_artwork_history(self, provider: str, orientation: str) -> list[str]:
+        """Oldest-first artwork IDs already shown for *provider* + *orientation*."""
+        return list(self._feed_shown.get(_feed_shown_key(provider, orientation), []))
+
+    async def _async_remember_shown_artwork(
+        self, provider: str, orientation: str, artwork_id: str
+    ) -> None:
+        """Persist *artwork_id* as the most recently shown work for this feed."""
+        if provider not in _MUSEUM_FEED_PROVIDERS:
+            return
+        aid = str(artwork_id or "").strip()
+        if not aid:
+            return
+        key = _feed_shown_key(provider, orientation)
+        history = [x for x in self._feed_shown.get(key, []) if x != aid]
+        history.append(aid)
+        if len(history) > _FEED_SHOWN_HISTORY_MAX:
+            history = history[-_FEED_SHOWN_HISTORY_MAX:]
+        if self._feed_shown.get(key) == history:
+            return
+        self._feed_shown[key] = history
+        await self._async_persist()
+
+    async def _async_remember_shown_from_filename(
+        self, provider: str, orientation: str, filename: str, prefix: str
+    ) -> None:
+        """Record the artwork ID encoded in a same-day cached feed filename."""
+        await self._async_remember_shown_artwork(
+            provider, orientation, _artwork_id_from_filename(filename, prefix)
+        )
+
+    async def _async_aic_search_page(
+        self,
+        session: aiohttp.ClientSession,
+        page: int,
+        ua_headers: dict[str, str],
+    ) -> dict[str, Any]:
+        """Fetch one AIC highlights search page (limit 45, pages 1-5)."""
+        params = {
+            "q": "painting",
+            "query[bool][must][0][term][is_public_domain]": "true",
+            "query[bool][must][1][term][is_boosted]": "true",
+            "fields": "id,title,artist_title,artist_display,date_display,image_id,thumbnail",
+            "page": str(page),
+            "limit": "45",
+        }
+        async with session.get(
+            "https://api.artic.edu/api/v1/artworks/search",
+            params=params,
+            headers=ua_headers,
+            timeout=_FETCH_TIMEOUT,
+        ) as resp:
+            if resp.status != 200:
+                raise SkillError(
+                    f"Art Institute of Chicago HTTP {resp.status}"
+                )
+            data = await resp.json()
+        return data if isinstance(data, dict) else {}
+
     async def _async_fetch_image_feed(
         self, skill: Skill, entry: "ConfigEntry | None" = None
     ) -> str:
@@ -1348,6 +1539,7 @@ class SkillManager:
             "artist": "",
             "source": _FEED_PROVIDER_LABELS.get(str(provider), str(provider or "")),
         }
+        shown_artwork_id = ""
 
         try:
             if provider == "nasa_apod":
@@ -1450,6 +1642,12 @@ class SkillManager:
                 existing = await self._find_existing_feed_image_record(prefix=prefix)
                 if existing:
                     existing_id, existing_fn = existing
+                    await self._async_remember_shown_from_filename(
+                        "art_institute_chicago",
+                        target_orient,
+                        existing_fn,
+                        prefix,
+                    )
                     if not need_meta or existing_id in self._feed_metadata:
                         return existing_id
                     # Backfill metadata for the EXACT already-saved artwork ID
@@ -1483,69 +1681,62 @@ class SkillManager:
                 # AIC's curated highlights (is_boosted=true, ~229 iconic public-domain
                 # paintings by Van Gogh, Monet, Renoir, Cassatt, Seurat, Hopper, etc.)
                 # fit cleanly inside AIC's 1,000-result search window.
-                page = (seed % 5) + 1
-                params = {
-                    "q": "painting",
-                    "query[bool][must][0][term][is_public_domain]": "true",
-                    "query[bool][must][1][term][is_boosted]": "true",
-                    "fields": "id,title,artist_title,artist_display,date_display,image_id,thumbnail",
-                    "page": str(page),
-                    "limit": "45",
-                }
-                async with session.get(
-                    "https://api.artic.edu/api/v1/artworks/search",
-                    params=params,
-                    headers=ua_headers,
-                    timeout=_FETCH_TIMEOUT,
-                ) as resp:
-                    if resp.status != 200:
-                        raise SkillError(
-                            f"Art Institute of Chicago HTTP {resp.status}"
-                        )
-                    data = await resp.json()
-                items = [
-                    a for a in (data.get("data") or []) if a.get("image_id")
-                ]
-                if not items and page != 1:
-                    params["page"] = "1"
-                    async with session.get(
-                        "https://api.artic.edu/api/v1/artworks/search",
-                        params=params,
-                        headers=ua_headers,
-                        timeout=_FETCH_TIMEOUT,
-                    ) as resp:
-                        if resp.status != 200:
-                            raise SkillError(
-                                f"Art Institute of Chicago HTTP {resp.status}"
-                            )
-                        data = await resp.json()
+                history = self._shown_artwork_history(
+                    "art_institute_chicago", target_orient
+                )
+                shown_ids = set(history)
+                start_page = (seed % _AIC_SEARCH_PAGES) + 1
+                union_pool: list[dict[str, Any]] = []
+                union_ids: set[str] = set()
+                picked: dict[str, Any] | None = None
+                data: dict[str, Any] = {}
+                for step in range(_AIC_SEARCH_PAGES):
+                    page = ((start_page - 1 + step) % _AIC_SEARCH_PAGES) + 1
+                    data = await self._async_aic_search_page(
+                        session, page, ua_headers
+                    )
                     items = [
                         a for a in (data.get("data") or []) if a.get("image_id")
                     ]
-                if not items:
+                    pool = _aic_preferred_pool(items, target_orient)
+                    for item in pool:
+                        aid = str(item.get("id") or item.get("image_id") or "")
+                        if aid and aid not in union_ids:
+                            union_ids.add(aid)
+                            union_pool.append(item)
+                    unseen = [
+                        item
+                        for item in pool
+                        if str(item.get("id") or item.get("image_id") or "")
+                        not in shown_ids
+                    ]
+                    if unseen:
+                        picked = unseen[seed % len(unseen)]
+                        break
+                if picked is None:
+                    if not union_pool:
+                        raise SkillError(
+                            "Art Institute of Chicago returned no public-domain artworks"
+                        )
+                    picked = _pick_unseen_or_lru(
+                        union_pool,
+                        seed,
+                        history,
+                        lambda item: item.get("id") or item.get("image_id"),
+                    )
+                if not picked:
                     raise SkillError(
                         "Art Institute of Chicago returned no public-domain artworks"
                     )
-                matched = []
-                matched_named = []
-                for item in items:
-                    thumb = item.get("thumbnail") or {}
-                    w = thumb.get("width") or 0
-                    h = thumb.get("height") or 0
-                    if w >= 400 and h >= 400 and _matches_orientation(
-                        w, h, target_orient
-                    ):
-                        matched.append(item)
-                        if _has_named_artist(str(item.get("artist_title") or "")):
-                            matched_named.append(item)
-                pool = matched_named or matched or items
-                picked = pool[seed % len(pool)]
                 iiif_base = (
                     (data.get("config") or {}).get("iiif_url")
                     or "https://www.artic.edu/iiif/2"
                 ).rstrip("/")
                 image_url = (
                     f"{iiif_base}/{picked['image_id']}/full/1686,/0/default.jpg"
+                )
+                shown_artwork_id = str(
+                    picked.get("id") or picked.get("image_id") or ""
                 )
                 filename = f"{prefix}{picked.get('id', picked['image_id'])}.jpg"
                 raw_disp = str(picked.get("artist_display") or "")
@@ -1562,6 +1753,9 @@ class SkillManager:
                 existing = await self._find_existing_feed_image_record(prefix=prefix)
                 if existing:
                     existing_id, existing_fn = existing
+                    await self._async_remember_shown_from_filename(
+                        "met_museum", target_orient, existing_fn, prefix
+                    )
                     if not need_meta or existing_id in self._feed_metadata:
                         return existing_id
                     oid_str = os.path.splitext(existing_fn[len(prefix):])[0]
@@ -1585,29 +1779,25 @@ class SkillManager:
                                 )
                     return existing_id
                 seed = _daily_seed("met", today_str, target_orient)
-                offset = (seed % 8) * 100
+                history = self._shown_artwork_history("met_museum", target_orient)
+                shown_ids = set(history)
                 search_url = (
                     "https://collectionapi.metmuseum.org/public/collection/v1.1/search"
                 )
-                params = {
-                    "isHighlight": "true",
-                    "hasImages": "true",
-                    "q": "painting",
-                    "offset": str(offset),
-                    "limit": "100",
-                }
-                async with session.get(
-                    search_url,
-                    params=params,
-                    headers=ua_headers,
-                    timeout=_FETCH_TIMEOUT,
-                ) as resp:
-                    if resp.status != 200:
-                        raise SkillError(f"Met Museum search HTTP {resp.status}")
-                    data = await resp.json()
-                object_ids = data.get("objectIDs") or []
-                if not object_ids and offset != 0:
-                    params["offset"] = "0"
+                start_window = seed % _MET_SEARCH_WINDOWS
+                picked_obj: dict[str, Any] | None = None
+                cycle_pool: list[dict[str, Any]] = []
+                cycle_ids: set[str] = set()
+                saw_any_ids = False
+
+                async def _met_search(offset: int) -> list[Any]:
+                    params = {
+                        "isHighlight": "true",
+                        "hasImages": "true",
+                        "q": "painting",
+                        "offset": str(offset),
+                        "limit": "100",
+                    }
                     async with session.get(
                         search_url,
                         params=params,
@@ -1618,45 +1808,88 @@ class SkillManager:
                             raise SkillError(
                                 f"Met Museum search HTTP {resp.status}"
                             )
-                        data = await resp.json()
-                    object_ids = data.get("objectIDs") or []
-                if not object_ids:
-                    raise SkillError("Met Museum search returned no artworks")
+                        payload = await resp.json()
+                    return list(payload.get("objectIDs") or [])
 
-                chosen_obj: dict[str, Any] | None = None
-                oriented_fallback: dict[str, Any] | None = None
-                fallback_obj: dict[str, Any] | None = None
-                start_idx = seed % len(object_ids)
-                max_probes = min(10, len(object_ids))
-                for step in range(max_probes):
-                    oid = object_ids[(start_idx + step) % len(object_ids)]
-                    obj_url = (
-                        "https://collectionapi.metmuseum.org/public/collection/v1/"
-                        f"objects/{oid}"
-                    )
-                    async with session.get(
-                        obj_url, headers=ua_headers, timeout=_FETCH_TIMEOUT
-                    ) as resp:
-                        if resp.status != 200:
-                            continue
-                        obj = await resp.json()
-                    img_src = obj.get("primaryImage") or obj.get(
-                        "primaryImageSmall"
-                    )
-                    if not obj.get("isPublicDomain") or not img_src:
-                        continue
-                    if fallback_obj is None:
-                        fallback_obj = obj
-                    dims = _met_object_dimensions(obj)
-                    if dims is not None and _matches_orientation(
-                        dims[0], dims[1], target_orient
-                    ):
-                        if oriented_fallback is None:
-                            oriented_fallback = obj
-                        if _has_named_artist(str(obj.get("artistDisplayName") or "")):
-                            chosen_obj = obj
+                async def _met_probe(
+                    object_ids: list[Any], *, skip_shown: bool
+                ) -> dict[str, Any] | None:
+                    chosen_obj: dict[str, Any] | None = None
+                    oriented_fallback: dict[str, Any] | None = None
+                    fallback_obj: dict[str, Any] | None = None
+                    start_idx = seed % len(object_ids)
+                    probes = 0
+                    for step in range(len(object_ids)):
+                        if probes >= _MET_PROBES_PER_WINDOW:
                             break
-                picked_obj = chosen_obj or oriented_fallback or fallback_obj
+                        oid = object_ids[(start_idx + step) % len(object_ids)]
+                        oid_str = str(oid)
+                        if skip_shown and oid_str in shown_ids:
+                            continue
+                        probes += 1
+                        obj_url = (
+                            "https://collectionapi.metmuseum.org/public/collection/v1/"
+                            f"objects/{oid}"
+                        )
+                        async with session.get(
+                            obj_url, headers=ua_headers, timeout=_FETCH_TIMEOUT
+                        ) as resp:
+                            if resp.status != 200:
+                                continue
+                            obj = await resp.json()
+                        img_src = obj.get("primaryImage") or obj.get(
+                            "primaryImageSmall"
+                        )
+                        if not obj.get("isPublicDomain") or not img_src:
+                            continue
+                        if oid_str not in cycle_ids:
+                            cycle_ids.add(oid_str)
+                            cycle_pool.append(obj)
+                        if fallback_obj is None:
+                            fallback_obj = obj
+                        dims = _met_object_dimensions(obj)
+                        if dims is not None and _matches_orientation(
+                            dims[0], dims[1], target_orient
+                        ):
+                            if oriented_fallback is None:
+                                oriented_fallback = obj
+                            if _has_named_artist(
+                                str(obj.get("artistDisplayName") or "")
+                            ):
+                                chosen_obj = obj
+                                break
+                    return chosen_obj or oriented_fallback or fallback_obj
+
+                for window_step in range(_MET_SEARCH_WINDOWS):
+                    offset = (
+                        (start_window + window_step) % _MET_SEARCH_WINDOWS
+                    ) * 100
+                    object_ids = await _met_search(offset)
+                    if not object_ids and offset != 0:
+                        object_ids = await _met_search(0)
+                    if not object_ids:
+                        continue
+                    saw_any_ids = True
+                    picked_obj = await _met_probe(object_ids, skip_shown=True)
+                    if picked_obj:
+                        break
+                if not saw_any_ids:
+                    raise SkillError("Met Museum search returned no artworks")
+                if not picked_obj:
+                    # Candidate windows were exhausted of unseen works: cycle
+                    # through the least-recently-shown suitable object.
+                    offset = start_window * 100
+                    object_ids = await _met_search(offset)
+                    if not object_ids and offset != 0:
+                        object_ids = await _met_search(0)
+                    if object_ids:
+                        await _met_probe(object_ids, skip_shown=False)
+                    picked_obj = _pick_unseen_or_lru(
+                        cycle_pool,
+                        seed,
+                        history,
+                        lambda obj: obj.get("objectID"),
+                    )
                 if not picked_obj:
                     raise SkillError(
                         "Met Museum returned no public-domain images in daily candidates"
@@ -1664,6 +1897,7 @@ class SkillManager:
                 image_url = picked_obj.get("primaryImage") or picked_obj.get(
                     "primaryImageSmall"
                 )
+                shown_artwork_id = str(picked_obj.get("objectID") or "")
                 filename = f"{prefix}{picked_obj.get('objectID', 'artwork')}.jpg"
                 metadata = {
                     "title": _clean_text(picked_obj.get("title")),
@@ -1678,6 +1912,9 @@ class SkillManager:
                 existing = await self._find_existing_feed_image_record(prefix=prefix)
                 if existing:
                     existing_id, existing_fn = existing
+                    await self._async_remember_shown_from_filename(
+                        "cleveland_museum", target_orient, existing_fn, prefix
+                    )
                     if not need_meta or existing_id in self._feed_metadata:
                         return existing_id
                     cid_str = os.path.splitext(existing_fn[len(prefix):])[0]
@@ -1709,31 +1946,26 @@ class SkillManager:
                                 )
                     return existing_id
                 seed = _daily_seed("cleveland", today_str, target_orient)
-                skip = (seed % 80) * 40
+                history = self._shown_artwork_history(
+                    "cleveland_museum", target_orient
+                )
+                shown_ids = set(history)
+                start_window = seed % _CLEVELAND_SKIP_WINDOWS
                 base_url = (
                     "https://openaccess-api.clevelandart.org/api/artworks/"
                 )
-                params = {
-                    "cc0": "1",
-                    "has_image": "1",
-                    "type": "Painting",
-                    "limit": "40",
-                    "skip": str(skip),
-                }
-                async with session.get(
-                    base_url,
-                    params=params,
-                    headers=ua_headers,
-                    timeout=_FETCH_TIMEOUT,
-                ) as resp:
-                    if resp.status != 200:
-                        raise SkillError(
-                            f"Cleveland Museum HTTP {resp.status}"
-                        )
-                    data = await resp.json()
-                items = data.get("data") or []
-                if not items and skip != 0:
-                    params["skip"] = "0"
+                union_pool: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                union_ids: set[str] = set()
+                picked_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+
+                async def _cleveland_page(skip: int) -> list[dict[str, Any]]:
+                    params = {
+                        "cc0": "1",
+                        "has_image": "1",
+                        "type": "Painting",
+                        "limit": str(_CLEVELAND_PAGE_SIZE),
+                        "skip": str(skip),
+                    }
                     async with session.get(
                         base_url,
                         params=params,
@@ -1744,47 +1976,48 @@ class SkillManager:
                             raise SkillError(
                                 f"Cleveland Museum HTTP {resp.status}"
                             )
-                        data = await resp.json()
-                    items = data.get("data") or []
+                        payload = await resp.json()
+                    return list(payload.get("data") or [])
 
-                all_candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
-                oriented_candidates: list[
-                    tuple[dict[str, Any], dict[str, Any]]
-                ] = []
-                oriented_named: list[
-                    tuple[dict[str, Any], dict[str, Any]]
-                ] = []
-                for item in items:
-                    images_obj = item.get("images") or {}
-                    variant = images_obj.get("print") or images_obj.get("web")
-                    if not isinstance(variant, dict) or not variant.get("url"):
-                        continue
-                    all_candidates.append((item, variant))
-                    try:
-                        w = float(variant.get("width") or 0)
-                        h = float(variant.get("height") or 0)
-                    except (TypeError, ValueError):
-                        w = h = 0.0
-                    if w > 0 and h > 0 and _matches_orientation(
-                        w, h, target_orient
-                    ):
-                        oriented_candidates.append((item, variant))
-                        creators = item.get("creators") or []
-                        c_desc = (
-                            str(creators[0].get("description") or "")
-                            if creators and isinstance(creators[0], dict)
-                            else ""
+                for step in range(_CLEVELAND_WINDOW_ATTEMPTS):
+                    skip = (
+                        (start_window + step) % _CLEVELAND_SKIP_WINDOWS
+                    ) * _CLEVELAND_PAGE_SIZE
+                    items = await _cleveland_page(skip)
+                    if not items and skip != 0:
+                        items = await _cleveland_page(0)
+                    pool = _cleveland_preferred_pool(items, target_orient)
+                    for pair in pool:
+                        aid = str(pair[0].get("id") or "")
+                        if aid and aid not in union_ids:
+                            union_ids.add(aid)
+                            union_pool.append(pair)
+                    unseen = [
+                        pair
+                        for pair in pool
+                        if str(pair[0].get("id") or "") not in shown_ids
+                    ]
+                    if unseen:
+                        picked_pair = unseen[seed % len(unseen)]
+                        break
+                if picked_pair is None:
+                    if not union_pool:
+                        raise SkillError(
+                            "Cleveland Museum of Art returned no CC0 images"
                         )
-                        c_name = re.sub(r"\s*\([^)]*\)\s*$", "", _clean_text(c_desc)).strip()
-                        if _has_named_artist(c_name):
-                            oriented_named.append((item, variant))
-                pool = oriented_named or oriented_candidates or all_candidates
-                if not pool:
+                    picked_pair = _pick_unseen_or_lru(
+                        union_pool,
+                        seed,
+                        history,
+                        lambda pair: pair[0].get("id"),
+                    )
+                if not picked_pair:
                     raise SkillError(
                         "Cleveland Museum of Art returned no CC0 images"
                     )
-                picked_item, picked_variant = pool[seed % len(pool)]
+                picked_item, picked_variant = picked_pair
                 image_url = picked_variant["url"]
+                shown_artwork_id = str(picked_item.get("id") or "")
                 filename = f"{prefix}{picked_item.get('id', 'artwork')}.jpg"
                 creators = picked_item.get("creators") or []
                 artist_name = ""
@@ -1897,6 +2130,10 @@ class SkillManager:
             existing_id = await self._find_existing_feed_image(filename=filename)
             if existing_id:
                 await self._async_record_feed_metadata(existing_id, metadata)
+                if shown_artwork_id:
+                    await self._async_remember_shown_artwork(
+                        str(provider), target_orient, shown_artwork_id
+                    )
                 return existing_id
 
             download_headers = (
@@ -1925,6 +2162,10 @@ class SkillManager:
             else getattr(record, "image_id")
         )
         await self._async_record_feed_metadata(image_id, metadata)
+        if shown_artwork_id:
+            await self._async_remember_shown_artwork(
+                str(provider), target_orient, shown_artwork_id
+            )
         return image_id
 
     async def _async_pick_image_album(self, skill: Skill, entry: "ConfigEntry") -> str:
