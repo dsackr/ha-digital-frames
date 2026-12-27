@@ -62,6 +62,10 @@ from .const import (
     COLOR_PIPELINE_FAST,
     COLOR_PIPELINE_VIVID,
     DEFAULT_COLOR_PIPELINE,
+    CONF_INFO_BOX_ENABLED,
+    CONF_INFO_BOX_POSITION,
+    CONF_INFO_BOX_STYLE,
+    DEFAULT_INFO_BOX_ENABLED,
 )
 from .frame_types import FRAME_TYPES
 from .helpers import (
@@ -806,6 +810,16 @@ class DigitalFramesOptionsFlow(OptionsFlow):
                 user_input[CONF_ORIENTATION_FOLLOW_DEVICE] = (
                     self.config_entry.options[CONF_ORIENTATION_FOLLOW_DEVICE]
                 )
+            # Carry Info Box keys through a partial save (tests / older
+            # clients) so a switch-set ON is not wiped. The HA Configure
+            # form always submits these fields when they are on the schema.
+            for key in (
+                CONF_INFO_BOX_ENABLED,
+                CONF_INFO_BOX_POSITION,
+                CONF_INFO_BOX_STYLE,
+            ):
+                if key not in user_input and key in self.config_entry.options:
+                    user_input[key] = self.config_entry.options[key]
 
             return self.async_create_entry(title="", data=user_input)
 
@@ -858,6 +872,32 @@ class DigitalFramesOptionsFlow(OptionsFlow):
         current_color_pipeline: str = self.config_entry.options.get(
             CONF_COLOR_PIPELINE, DEFAULT_COLOR_PIPELINE
         )
+        current_info_box: bool = bool(
+            self.config_entry.options.get(
+                CONF_INFO_BOX_ENABLED, DEFAULT_INFO_BOX_ENABLED
+            )
+        )
+        from .image_overlay import (  # noqa: PLC0415
+            DEFAULT_OVERLAY_POSITION,
+            DEFAULT_OVERLAY_STYLE,
+        )
+        from .info_box import (  # noqa: PLC0415
+            OVERLAY_POSITION_LABELS,
+            OVERLAY_STYLE_LABELS,
+        )
+
+        current_info_box_position: str = str(
+            self.config_entry.options.get(
+                CONF_INFO_BOX_POSITION, DEFAULT_OVERLAY_POSITION
+            )
+        )
+        if current_info_box_position not in OVERLAY_POSITION_LABELS:
+            current_info_box_position = DEFAULT_OVERLAY_POSITION
+        current_info_box_style: str = str(
+            self.config_entry.options.get(CONF_INFO_BOX_STYLE, DEFAULT_OVERLAY_STYLE)
+        )
+        if current_info_box_style not in OVERLAY_STYLE_LABELS:
+            current_info_box_style = DEFAULT_OVERLAY_STYLE
 
         # Entries created before CONF_SIZE existed have no size on file --
         # rather than guess one (ambiguous once multiple panels share a
@@ -983,6 +1023,20 @@ class DigitalFramesOptionsFlow(OptionsFlow):
                         CONF_COLOR_PIPELINE, default=current_color_pipeline
                     )
                 ] = vol.In(color_pipeline_options)
+
+        # Per-frame Info Box (KPF 45) — every driver, same option set as
+        # the Image of the Day skill overlay.
+        schema_dict[
+            vol.Optional(CONF_INFO_BOX_ENABLED, default=current_info_box)
+        ] = bool
+        schema_dict[
+            vol.Optional(
+                CONF_INFO_BOX_POSITION, default=current_info_box_position
+            )
+        ] = vol.In(OVERLAY_POSITION_LABELS)
+        schema_dict[
+            vol.Optional(CONF_INFO_BOX_STYLE, default=current_info_box_style)
+        ] = vol.In(OVERLAY_STYLE_LABELS)
 
         return self.async_show_form(
             step_id="init",

@@ -1,6 +1,6 @@
 """Select platform for the Fraimic integration.
 
-One entity per frame: an Orientation select.
+Per-frame selects: Orientation, plus Info Box placement and style.
 
 **Fraimic / Spectra frames** — Auto / Portrait / Landscape:
 
@@ -38,6 +38,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     CONF_DRIVER,
+    CONF_INFO_BOX_POSITION,
+    CONF_INFO_BOX_STYLE,
     CONF_ORIENTATION,
     CONF_ORIENTATION_FOLLOW_DEVICE,
     DOMAIN,
@@ -46,6 +48,8 @@ from .const import (
     ORIENTATION_LANDSCAPE,
     ORIENTATION_PORTRAIT,
 )
+from .image_overlay import DEFAULT_OVERLAY_POSITION, DEFAULT_OVERLAY_STYLE
+from .info_box import OVERLAY_POSITION_LABELS, OVERLAY_STYLE_LABELS
 from .sensor import frame_device_info
 
 if TYPE_CHECKING:
@@ -84,14 +88,15 @@ async def async_setup_entry(
     coordinator = hass.data[DOMAIN][entry.entry_id]
     from .const import DRIVER_SAMSUNG  # noqa: PLC0415
 
+    entities: list[SelectEntity] = []
     if entry.data.get(CONF_DRIVER) == DRIVER_MEURAL:
-        async_add_entities([MeuralOrientationSelect(coordinator, entry)])
-        return
-    if entry.data.get(CONF_DRIVER) == DRIVER_SAMSUNG:
-        # Manual orientation lock for crop/send only (no gsensor follow yet).
-        async_add_entities([DigitalFramesOrientationSelect(coordinator, entry)])
-        return
-    async_add_entities([DigitalFramesOrientationSelect(coordinator, entry)])
+        entities.append(MeuralOrientationSelect(coordinator, entry))
+    else:
+        # Samsung: manual orientation lock for crop/send only (no gsensor follow).
+        entities.append(DigitalFramesOrientationSelect(coordinator, entry))
+    entities.append(DigitalFramesInfoBoxPlacementSelect(coordinator, entry))
+    entities.append(DigitalFramesInfoBoxStyleSelect(coordinator, entry))
+    async_add_entities(entities)
 
 
 class DigitalFramesOrientationSelect(CoordinatorEntity, SelectEntity):
@@ -216,4 +221,88 @@ class MeuralOrientationSelect(CoordinatorEntity, SelectEntity):
         )
         if unchanged:
             await self.coordinator.async_redisplay_last()
+        self.async_write_ha_state()
+
+
+_POSITION_LABEL_TO_VALUE = {
+    label: value for value, label in OVERLAY_POSITION_LABELS.items()
+}
+_STYLE_LABEL_TO_VALUE = {
+    label: value for value, label in OVERLAY_STYLE_LABELS.items()
+}
+
+
+class DigitalFramesInfoBoxPlacementSelect(CoordinatorEntity, SelectEntity):
+    """Per-frame Info Box placement, persisted to config entry options."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Info Box Placement"
+    _attr_icon = "mdi:dock-bottom"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(OVERLAY_POSITION_LABELS.values())
+
+    def __init__(
+        self, coordinator: "DigitalFramesCoordinator", entry: "ConfigEntry"
+    ) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_info_box_placement"
+
+    @property
+    def device_info(self) -> "DeviceInfo":
+        return frame_device_info(self.hass, self.coordinator, self._entry)
+
+    @property
+    def current_option(self) -> str:
+        value = str(
+            self._entry.options.get(CONF_INFO_BOX_POSITION, DEFAULT_OVERLAY_POSITION)
+        )
+        return OVERLAY_POSITION_LABELS.get(
+            value, OVERLAY_POSITION_LABELS[DEFAULT_OVERLAY_POSITION]
+        )
+
+    async def async_select_option(self, option: str) -> None:
+        value = _POSITION_LABEL_TO_VALUE.get(option, DEFAULT_OVERLAY_POSITION)
+        self.hass.config_entries.async_update_entry(
+            self._entry,
+            options={**self._entry.options, CONF_INFO_BOX_POSITION: value},
+        )
+        self.async_write_ha_state()
+
+
+class DigitalFramesInfoBoxStyleSelect(CoordinatorEntity, SelectEntity):
+    """Per-frame Info Box style, persisted to config entry options."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Info Box Style"
+    _attr_icon = "mdi:palette-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(OVERLAY_STYLE_LABELS.values())
+
+    def __init__(
+        self, coordinator: "DigitalFramesCoordinator", entry: "ConfigEntry"
+    ) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_info_box_style"
+
+    @property
+    def device_info(self) -> "DeviceInfo":
+        return frame_device_info(self.hass, self.coordinator, self._entry)
+
+    @property
+    def current_option(self) -> str:
+        value = str(
+            self._entry.options.get(CONF_INFO_BOX_STYLE, DEFAULT_OVERLAY_STYLE)
+        )
+        return OVERLAY_STYLE_LABELS.get(
+            value, OVERLAY_STYLE_LABELS[DEFAULT_OVERLAY_STYLE]
+        )
+
+    async def async_select_option(self, option: str) -> None:
+        value = _STYLE_LABEL_TO_VALUE.get(option, DEFAULT_OVERLAY_STYLE)
+        self.hass.config_entries.async_update_entry(
+            self._entry,
+            options={**self._entry.options, CONF_INFO_BOX_STYLE: value},
+        )
         self.async_write_ha_state()

@@ -194,3 +194,24 @@ def test_compose_feed_image_with_overlay_spectra_and_rgb_codecs():
 def test_overlay_constants_cover_all_options():
     assert len(OVERLAY_POSITIONS) == 6
     assert len(OVERLAY_STYLES) == 4
+
+
+def test_compose_feed_image_with_overlay_honors_manual_crop():
+    raw = _solid_image_bytes(1000, 1000, (40, 120, 200))
+    jpg_bytes, prev = compose_feed_image_with_overlay(
+        raw,
+        800,
+        480,
+        rotation=0,
+        locked=True,
+        metadata=SAMPLE_META,
+        position="bottom_left",
+        style="museum_placard",
+        codec_id=CODEC_JPEG_Q90,
+        crop_box=(0.1, 0.1, 0.9, 0.9),
+    )
+    assert jpg_bytes.startswith(b"\xff\xd8")
+    prev_img = Image.open(io.BytesIO(prev)).convert("RGB")
+    pw, ph = prev_img.size
+    bl_pixels = list(prev_img.crop((0, int(ph * 0.7), int(pw * 0.45), ph)).getdata())
+    assert any(r > 200 and g > 200 and b > 200 for r, g, b in bl_pixels)

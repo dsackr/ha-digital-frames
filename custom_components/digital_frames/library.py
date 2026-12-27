@@ -2252,7 +2252,13 @@ class LibraryManager:
         the crop within only that fraction of this frame's own canvas and
         fills the rest black -- see panel_codec.encode_for_panel's *dest_box*
         and wall_geometry.compute_wallpaper_crop_boxes (KPF 36: a frame that
-        only partly overlaps a wallpaper's image rect)."""
+        only partly overlaps a wallpaper's image rect).
+
+        When *entry* has the per-frame Info Box on (KPF 45) and this is not
+        a windowed wallpaper send, the overlay is stamped at composition
+        time via the same renderer Image of the Day uses. Overlayed payloads
+        are never written to the shared .bin cache (the cache stays the
+        clean encode so frames with the box off keep hitting it)."""
         record = await self._find_image(image_id)
         if record is None:
             raise LibraryBackendError(f"Image '{image_id}' not found")
@@ -2317,7 +2323,15 @@ class LibraryManager:
             )
         cache_codec_id = _cache_codec_id(codec_id, color_pipeline)
 
-        if pack_method is None and crop_box_override is None:
+        from .info_box import info_box_enabled_for_entry  # noqa: PLC0415
+
+        apply_info_box = (
+            entry is not None
+            and dest_box_override is None
+            and info_box_enabled_for_entry(entry)
+        )
+
+        if pack_method is None and crop_box_override is None and not apply_info_box:
             cached = await self._backend.async_get_bin(
                 image_id, width, height, spec.variant, cache_codec_id
             )
@@ -2351,6 +2365,27 @@ class LibraryManager:
                     fallback_key = "portrait" if width < height else "landscape"
                     crop_box = record.crops.get(fallback_key)
         effective_method = pack_method or "fast"
+
+        if apply_info_box:
+            from .info_box import (  # noqa: PLC0415
+                async_metadata_for_library_image,
+                compose_with_frame_info_box,
+            )
+
+            metadata = await async_metadata_for_library_image(
+                self.hass, self, image_id, raw_bytes, record
+            )
+            bin_bytes, _preview = await self.hass.async_add_executor_job(
+                lambda: compose_with_frame_info_box(
+                    raw_bytes,
+                    spec,
+                    entry,
+                    metadata,
+                    codec_id=codec_id,
+                    crop_box=tuple(crop_box) if crop_box else None,
+                )
+            )
+            return bin_bytes
 
         # PanelCodec seam: resolution selects split-half vs sequential (7.3")
         # packing. Do not call image_converter from here — encode_for_panel is

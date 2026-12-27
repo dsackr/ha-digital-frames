@@ -17,6 +17,7 @@ slideshow rotation. Drivers talk to devices on your network.
 - **Your library, not a photo dump.** Upload once, organize into albums, reuse across frames and scenes.
 - **A gallery wall out of the box.** Curated public-domain art packs install with one click.
 - **Set it and forget it.** Daily agenda, skills, schedules.
+- **Optional Info Box per frame.** Turn on a metadata placard (title, date, artist) for every image sent to a frame — same styles as Image of the Day. Configure it on the frame, or toggle `switch.<frame>_info_box`. If Image of the Day has its own Info Box on, those daily images still get the box even when the frame setting is off.
 - **Multi-vendor local drivers.** Fraimic / community e‑ink, Meural Canvas (local), experimental Samsung EM32DX, Roku TV (cast via HA's own Roku integration).
 
 ## Quick start
