@@ -1108,15 +1108,28 @@ def _register_services(hass: HomeAssistant) -> None:
 
             try:
                 source_bytes = await hass.async_add_executor_job(_read_source, abs_path)
-                image_bytes, preview_bytes = await hass.async_add_executor_job(
-                    encode_path_for_panel_with_preview,
-                    abs_path,
-                    spec.width,
-                    spec.height,
-                    spec.rotation,
-                    spec.locked,
+                from .info_box import async_maybe_encode_source_with_info_box  # noqa: PLC0415
+
+                overlaid = await async_maybe_encode_source_with_info_box(
+                    hass,
+                    entry,
+                    source_bytes,
+                    spec,
                     codec_id,
+                    filename=os.path.basename(abs_path),
                 )
+                if overlaid is not None:
+                    image_bytes, preview_bytes = overlaid
+                else:
+                    image_bytes, preview_bytes = await hass.async_add_executor_job(
+                        encode_path_for_panel_with_preview,
+                        abs_path,
+                        spec.width,
+                        spec.height,
+                        spec.rotation,
+                        spec.locked,
+                        codec_id,
+                    )
             except Exception as err:  # noqa: BLE001
                 raise HomeAssistantError(
                     f"Failed to convert image '{abs_path}': {err}"

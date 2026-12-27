@@ -144,6 +144,9 @@
           "rotate_portrait_180": "Flip Portrait Image",
           "rotate_landscape_180": "Flip Landscape Image",
           "color_pipeline": "Color pipeline",
+          "info_box_enabled": "Info Box",
+          "info_box_position": "Info Box Placement",
+          "info_box_style": "Info Box Style",
           "meural_email": "Meural / Netgear email",
           "meural_password": "Meural / Netgear password",
           "meural_unlink_cloud": "Unlink Meural cloud account"
@@ -155,6 +158,9 @@
           "resolution": "Panel profile used for packing images (size / origin). Only shown when the type was never set — it does not change in normal use.",
           "rotation_edge": "Only matters when the frame's Orientation is locked to its non-native orientation (e.g. a portrait frame hung landscape). Official Fraimic frames hang left-edge-up; if images on a rotated clone come out upside down, switch this.",
           "color_pipeline": "Fast (default) uses Floyd-Steinberg dithering — near-instant. Vivid matches Fraimic's own reference converter (enhance chain + Atkinson dither against idealized primaries) for a punchier look, but takes noticeably longer per image (roughly 1-3+ seconds on typical hardware, more on weaker boxes) — worth testing before enabling on a library with many photos.",
+          "info_box_enabled": "When on, every image sent to this frame gets a metadata placard (title, date created, artist). Off by default. An Image of the Day job with its own Info Box on still stamps IOTD images even if this frame setting is off; if both are on, the IOTD job's placement and style are used for those images.",
+          "info_box_position": "Corner or edge where the Info Box is drawn. Used when this frame's Info Box is on and the send is not an Image of the Day with its own overlay enabled.",
+          "info_box_style": "Visual style of the Info Box. Same choices as Image of the Day.",
           "meural_email": "Shared Netgear account for all Meural frames. Required for permanent pin (send) and album push. Leave blank to keep the current link.",
           "meural_password": "Required when linking or re-linking. Not stored in this form's options — only used to obtain tokens.",
           "meural_unlink_cloud": "Remove the shared Meural cloud link. Sends fall back to postcard-only until you link again."

@@ -1333,11 +1333,18 @@ class SkillManager:
         self._feed_metadata[image_id] = cleaned
         await self._async_persist()
 
+    def feed_metadata_for(self, image_id: str) -> dict[str, str] | None:
+        """Return persisted Image of the Day metadata for *image_id*, if any."""
+        meta = self._feed_metadata.get(image_id)
+        return dict(meta) if meta else None
+
     async def _async_fetch_image_feed_uncached(
         self, skill: Skill, *, target_orient: str = "portrait"
     ) -> str:
         provider = skill.config.get("feed_provider")
-        need_meta = bool(skill.config.get("overlay_enabled"))
+        # Always persist feed metadata so a per-frame Info Box (KPF 45) can
+        # stamp title/artist/date even when this skill's overlay is off.
+        need_meta = True
         session = async_get_clientsession(self.hass)
         today = dt_util.now()
         today_str = today.strftime("%Y-%m-%d")
@@ -2040,6 +2047,10 @@ class SkillManager:
 
         if skill.content_mode == "image_feed":
             image_id = await self._async_fetch_image_feed(skill, entry)
+            # IOTD overlay ON wins for this send (skill placement/style),
+            # even when the frame Info Box is off. When the skill overlay
+            # is off, return the library image_id so a frame with Info Box
+            # on can stamp its own placard on the normal library send path.
             if not bool(skill.config.get("overlay_enabled")):
                 return {"kind": "image_id", "image_id": image_id}
             return await self._async_render_image_feed_with_overlay(

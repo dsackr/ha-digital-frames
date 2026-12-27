@@ -4722,6 +4722,9 @@
         rotate_portrait_180: 'Flip Portrait Image',
         rotate_landscape_180: 'Flip Landscape Image',
         color_pipeline: 'Color pipeline',
+        info_box_enabled: 'Info Box',
+        info_box_position: 'Info Box Placement',
+        info_box_style: 'Info Box Style',
         meural_email: 'Meural / Netgear email',
         meural_password: 'Meural / Netgear password',
         meural_unlink_cloud: 'Unlink Meural cloud account',
@@ -4967,6 +4970,9 @@
           'resolution',
           'rotate_portrait_180',
           'rotate_landscape_180',
+          'info_box_enabled',
+          'info_box_position',
+          'info_box_style',
         ];
         const advancedNames = new Set([
           'scan_interval',

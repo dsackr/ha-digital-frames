@@ -1,4 +1,4 @@
-"""Metadata info box overlay for Image of the Day (image_feed) skills.
+"""Metadata info box overlay for Image of the Day and per-frame sends.
 
 Composes a compact, gallery-grade metadata placard (title, artist/date, source)
 onto the target frame's exact effective composition canvas (after auto-rotate
@@ -456,19 +456,28 @@ def compose_feed_image_with_overlay(
     style: str = DEFAULT_OVERLAY_STYLE,
     codec_id: str | None = None,
     color_pipeline: str = "fast",
+    crop_box: tuple[float, ...] | list[float] | None = None,
+    dest_box: tuple[float, ...] | list[float] | None = None,
 ) -> tuple[bytes, bytes]:
     """Compose *source_bytes* at *width*x*height*, stamp metadata overlay, and encode.
 
     Returns ``(wire_bytes, preview_png_bytes)`` matching ``panel_codec``'s
     contract for Spectra 6, Meural JPEG, and Samsung/Roku PNG panels.
+
+    *crop_box* / *dest_box* match ``panel_codec._compose_rgb`` so a library
+    send with a saved manual crop (or a windowed wallpaper slice) still
+    stamps the placard on the same canvas the un-overlaid encode would use.
     """
     from .image_converter import (  # noqa: PLC0415
         COLOR_PIPELINE_VIVID,
         _auto_rotate,
+        _crop_to_box,
+        _dest_pixel_box,
         _encode_preview_png,
         _enhance_for_panel,
         _open_as_rgb,
         _pack_p_image_fast,
+        _paste_windowed,
         _quantize_to_spectra6_p,
         _quantize_vivid_p,
         _resize_cover_centered,
@@ -476,9 +485,17 @@ def compose_feed_image_with_overlay(
     from .panel_codec import CODEC_JPEG_Q90, CODEC_PNG  # noqa: PLC0415
 
     image = _open_as_rgb(source_bytes)
-    if not locked:
-        image = _auto_rotate(image, width, height)
-    image = _resize_cover_centered(image, width, height)
+    if crop_box is not None:
+        dest_px = _dest_pixel_box(dest_box, width, height)
+        cropped = _crop_to_box(image, tuple(float(v) for v in crop_box))
+        if dest_px is not None:
+            image = _paste_windowed(cropped, dest_px, width, height)
+        else:
+            image = cropped.resize((width, height), Image.LANCZOS)
+    else:
+        if not locked:
+            image = _auto_rotate(image, width, height)
+        image = _resize_cover_centered(image, width, height)
 
     if codec_id in (CODEC_JPEG_Q90, CODEC_PNG):
         upright = render_metadata_overlay(
