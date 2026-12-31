@@ -257,6 +257,80 @@ async def test_orientation_select_default_is_auto(hass, make_frame_entry):
     assert state.state == "Auto (any picture, Fraimic default)"
 
 
+async def test_info_box_switch_defaults_off_and_persists(hass, make_frame_entry):
+    from custom_components.digital_frames.const import CONF_INFO_BOX_ENABLED
+
+    entry = make_frame_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    ent_reg = er.async_get(hass)
+    entity_id = ent_reg.async_get_entity_id(
+        "switch", DOMAIN, f"{entry.entry_id}_info_box"
+    )
+    assert entity_id is not None
+    # Existing orientation unique_id is unchanged.
+    assert (
+        ent_reg.async_get_entity_id(
+            "select", DOMAIN, f"{entry.entry_id}_orientation"
+        )
+        is not None
+    )
+    state = hass.states.get(entity_id)
+    assert state.state == "off"
+
+    await hass.services.async_call(
+        "switch",
+        "turn_on",
+        {"entity_id": entity_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert entry.options.get(CONF_INFO_BOX_ENABLED) is True
+    assert hass.states.get(entity_id).state == "on"
+
+
+async def test_info_box_placement_and_style_selects_persist(hass, make_frame_entry):
+    from custom_components.digital_frames.const import (
+        CONF_INFO_BOX_POSITION,
+        CONF_INFO_BOX_STYLE,
+    )
+
+    entry = make_frame_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    ent_reg = er.async_get(hass)
+    placement_id = ent_reg.async_get_entity_id(
+        "select", DOMAIN, f"{entry.entry_id}_info_box_placement"
+    )
+    style_id = ent_reg.async_get_entity_id(
+        "select", DOMAIN, f"{entry.entry_id}_info_box_style"
+    )
+    assert placement_id is not None
+    assert style_id is not None
+    assert hass.states.get(placement_id).state == "Bottom Left"
+    assert hass.states.get(style_id).state == "Museum Placard"
+
+    await hass.services.async_call(
+        "select",
+        "select_option",
+        {"entity_id": placement_id, "option": "Top Right"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "select",
+        "select_option",
+        {"entity_id": style_id, "option": "Bold Text on Solid Dark"},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert entry.options.get(CONF_INFO_BOX_POSITION) == "top_right"
+    assert entry.options.get(CONF_INFO_BOX_STYLE) == "solid_dark"
+
+
 # ---------------------------------------------------------------------------
 # Camera entity
 # ---------------------------------------------------------------------------

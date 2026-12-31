@@ -446,6 +446,14 @@ async def test_image_feed_art_institute_chicago_orientation_aware_and_dedup(
     assert fake_library.uploads[0]["raw"] == b"aic-portrait-jpeg"
     assert "_landscape_22.jpg" in fake_library.uploads[1]["filename"]
     assert fake_library.uploads[1]["raw"] == b"aic-landscape-jpeg"
+    # Overlay off still persists feed metadata so a per-frame Info Box can
+    # stamp title/artist/date on the subsequent library send (KPF 45).
+    portrait_meta = skill_manager.feed_metadata_for(r_p1["image_id"])
+    assert portrait_meta["title"] == "Portrait Painting"
+    assert portrait_meta["artist"] == "Vincent van Gogh"
+    landscape_meta = skill_manager.feed_metadata_for(r_l1["image_id"])
+    assert landscape_meta["title"] == "Landscape Painting"
+    assert landscape_meta["artist"] == "Claude Monet"
     # Verify AIC search requests always stay within AIC's 1,000-result cap (page <= 25 for limit=40)
     aic_search_calls = [
         call for call in aioclient_mock.mock_calls

@@ -14,6 +14,9 @@ from custom_components.digital_frames.const import (
     CONF_DRIVER,
     CONF_FAST_POLL_WHEN_QUEUED,
     CONF_FRAME_ALWAYS_ON,
+    CONF_INFO_BOX_ENABLED,
+    CONF_INFO_BOX_POSITION,
+    CONF_INFO_BOX_STYLE,
     CONF_ORIENTATION,
     CONF_ROTATE_LANDSCAPE_180,
     CONF_ROTATION_EDGE,
@@ -50,6 +53,12 @@ async def test_default_form_reflects_current_options(hass, make_frame_entry):
     assert "frame_sleep_minutes" not in field_names
     assert CONF_FRAME_ALWAYS_ON in field_names
     assert CONF_FAST_POLL_WHEN_QUEUED in field_names
+    assert CONF_INFO_BOX_ENABLED in field_names
+    assert CONF_INFO_BOX_POSITION in field_names
+    assert CONF_INFO_BOX_STYLE in field_names
+    assert defaults[CONF_INFO_BOX_ENABLED] is False
+    assert defaults[CONF_INFO_BOX_POSITION] == "bottom_left"
+    assert defaults[CONF_INFO_BOX_STYLE] == "museum_placard"
     # Frame Type is fixed at add time — not re-offered when size is already set
     # and no other type shares its resolution and byte layout (7.3" has none).
     assert "resolution" not in field_names
@@ -294,3 +303,63 @@ async def test_31_5_frame_type_can_be_relabelled_to_das2(hass, make_frame_entry)
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.data[CONF_SIZE] == "31.5_das2"
+
+
+async def test_info_box_fields_offered_for_samsung_and_default_off(hass):
+    """Info Box is a composition setting, not Spectra-only -- every driver
+    gets the same on/off + placement + style fields, defaulting off."""
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.digital_frames.const import DOMAIN, SAMSUNG_SIZE_LABEL
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_DRIVER: DRIVER_SAMSUNG,
+            "host": "192.168.1.60",
+            "name": "Samsung Display",
+            "width": 2560,
+            "height": 1440,
+            "size": SAMSUNG_SIZE_LABEL,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema = result["data_schema"].schema
+    field_names = {str(k) for k in schema}
+    assert CONF_INFO_BOX_ENABLED in field_names
+    defaults = {
+        str(k): k.default() for k in schema if getattr(k, "default", None) is not None
+    }
+    assert defaults[CONF_INFO_BOX_ENABLED] is False
+
+
+async def test_info_box_switch_setting_carried_through_partial_save(
+    hass, make_frame_entry
+):
+    entry = make_frame_entry(
+        options={
+            CONF_INFO_BOX_ENABLED: True,
+            CONF_INFO_BOX_POSITION: "top_right",
+            CONF_INFO_BOX_STYLE: "solid_dark",
+        }
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            "scan_interval": 300,
+            CONF_FAST_POLL_WHEN_QUEUED: False,
+            CONF_FRAME_ALWAYS_ON: False,
+            CONF_ROTATION_EDGE: "left",
+            "rotate_portrait_180": False,
+            "rotate_landscape_180": True,
+        },
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_INFO_BOX_ENABLED] is True
+    assert result["data"][CONF_INFO_BOX_POSITION] == "top_right"
+    assert result["data"][CONF_INFO_BOX_STYLE] == "solid_dark"

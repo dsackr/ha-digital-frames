@@ -133,6 +133,10 @@ Meural/Samsung, which never dither): per-frame choice between the default
 **Fast** (Floyd-Steinberg) and opt-in **Vivid** (Fraimic-style Atkinson) — see
 KPF 7 for what each pipeline actually does and why it's per-frame rather
 than global or default-on.
+
+**Info Box** (`CONF_INFO_BOX_ENABLED` / `_POSITION` / `_STYLE`, every driver):
+per-frame on/off plus the same placement and style choices as the Image of
+the Day overlay. Default off. See KPF 45.
 - **Entry points**: `config_flow.py` (`DigitalFramesOptionsFlow.async_step_init`), `digital-frames-panel.js` (`_renderFlowStep`, `_flowFieldLabelFallback`), `helpers.py` (`default_rotate_landscape_180`).
 - **If it silently breaks**: settings don't stick, labels show snake_case
   keys, Frame Type reappears for normal entries, the orientation lock
@@ -147,7 +151,9 @@ than global or default-on.
   `test_clone_size_does_not_default_landscape_flip_on`,
   `test_color_pipeline_field_defaults_to_fast_for_spectra_frame`,
   `test_color_pipeline_field_reflects_saved_vivid_choice`,
-  `test_color_pipeline_field_hidden_for_samsung`).
+  `test_color_pipeline_field_hidden_for_samsung`,
+  `test_info_box_fields_offered_for_samsung_and_default_off`,
+  `test_info_box_switch_setting_carried_through_partial_save`).
 
 ## 3. Coordinator polling & IP self-healing
 Each frame is polled periodically for battery/wifi/firmware/dimensions; if
@@ -856,16 +862,21 @@ tags, with rename/delete affecting every tagged image in one bulk write.
 
 ## 14. Send library image to a frame
 The panel's "Send to Canvas" — reuses/generates the cached `.bin` for that
-frame's resolution and delivers or queues it.
+frame's resolution and delivers or queues it. When the target frame's Info
+Box is on (KPF 45), `async_get_bin_for_send` stamps the placard at send
+time and does not write the overlayed payload into the shared `.bin` cache.
 - **Entry points**: `library_http.py` (`DigitalFramesLibrarySendView`),
-  `library.py` (`async_get_bin_for_send`), `coordinator.async_send_image_or_queue`.
+  `library.py` (`async_get_bin_for_send`), `info_box.py`,
+  `coordinator.async_send_image_or_queue`.
 - **If it silently breaks**: sends the wrong crop/orientation, or the
-  packer A/B override leaks into the normal cache.
+  packer A/B override leaks into the normal cache, or a frame with Info
+  Box on still receives a clean encode.
 - **Test status**: Panel-tested (`packtest.spec.js`, `dashboard.spec.js`).
   The underlying `async_get_bin_for_send` (KPF 11) and
   `async_send_image_or_queue` (KPF 4) are both backend-tested; the HTTP
   view wrapper itself (`DigitalFramesLibrarySendView`'s request/response
-  marshaling) is still a **Gap**.
+  marshaling) is still a **Gap**. Overlay-on library sends are covered in
+  `tests/python/unit/test_info_box.py`.
 
 ## 15. Direct upload-and-send (no library)
 Card/API path: upload an image directly to a specific frame via multipart,
@@ -877,7 +888,8 @@ wire payload are saved per frame (`last_sent.py`) so Resend (KPF 41) can
 repaint at full quality — the panel preview thumbnail is not what gets
 sent again.
 - **Entry points**: `http_api.py` (`DigitalFramesSendImageView`,
-  `resolve_frame_by_entity`), `digital-frames-card.js` (`_stageFile`/`_send`),
+  `resolve_frame_by_entity`), `info_box.py`
+  (`async_maybe_encode_source_with_info_box`), `digital-frames-card.js` (`_stageFile`/`_send`),
   `digital-frames-panel.js` (`_sendFromWallPicker`), `last_sent.py`
   (`async_store_last_sent`).
 - **If it silently breaks**: card sends silently fail, or the wrong frame
@@ -1171,8 +1183,8 @@ schedule to "broken" instead of erroring at fire time.
   scene at fire time, target-deleted → target_missing + disabled, edit repairs
   a broken schedule, `next_fire_at` math including monthly day-of-month clamping).
 
-## 21. HA entities: sensors + Orientation select + Camera display
-Read-only device telemetry (battery/wifi/charging/firmware/IP/queued-on-deck), a per-frame Orientation control that persists into config entry options (supporting lock/unlock and follow-device settings), and a Camera entity representing the frame's dynamic canvas (active photo display).
+## 21. HA entities: sensors + Orientation select + Info Box switch/selects + Camera display
+Read-only device telemetry (battery/wifi/charging/firmware/IP/queued-on-deck), a per-frame Orientation control that persists into config entry options (supporting lock/unlock and follow-device settings), a per-frame Info Box switch plus Placement and Style selects (KPF 45), and a Camera entity representing the frame's dynamic canvas (active photo display).
 
 `sensor.*_queued_image` is `idle` or `queued`; when queued, attributes
 include `image_id` (library id when known) and `queued_at` (unix time) so
@@ -1212,12 +1224,14 @@ The IP address display includes an external link icon opening the frame's UI
 The actual keep-awake status parsed from the frame's HTML `/info` page is
 displayed if available.
 - **Entry points**: `sensor.py` (all `Fraimic*Sensor` classes), `select.py`
-  (`DigitalFramesOrientationSelect`, `MeuralOrientationSelect`), `camera.py` (`DigitalFramesCamera`);
+  (`DigitalFramesOrientationSelect`, `MeuralOrientationSelect`,
+  `DigitalFramesInfoBoxPlacementSelect`, `DigitalFramesInfoBoxStyleSelect`),
+  `switch.py` (`DigitalFramesInfoBoxSwitch`), `camera.py` (`DigitalFramesCamera`);
   `digital-frames-panel.js` (`_openFrameSettingsMenu`, `_renderFrameOrientationDisplay`,
   `_stageFrameOrientation`, `_pollFrameOrientation`, the `frame-settings-save` click handler);
   `library_http.py` (`DigitalFramesFramePollOrientationView`).
 - **If it silently breaks**: wrong/missing sensor values, selecting an orientation doesn't change rendering, locking/unlocking fails, the camera entity fails to load or serve the active frame image, orientation icons jump around as the label text changes length, an orientation click auto-applies without a Save Changes step (or Save Changes silently drops a staged orientation change), Rediscover does nothing / leaves the frame's displayed orientation stale, or the external link icon or actual keep-awake status is missing or incorrect. A real bug found in production (2026-07-30): `DigitalFramesCamera.async_camera_image` imported `_get_manager` from `.library`, but that helper is defined in `.library_http` -- a hard `ImportError` on every camera snapshot request once no in-memory `last_thumbnail` was cached (e.g. right after a restart), 500ing the entity's `camera_proxy` endpoint. Fixed by importing from the correct module.
-- **Test status**: **Backend-tested** — `tests/python/setup/test_entities.py` (including `test_camera_image_falls_back_to_library_thumbnail`, which exercises the `last_thumbnail is None` path that reaches the `_get_manager` import -- confirmed to fail with the original `ImportError` before the fix), `tests/python/library/test_library_http_frame_poll_orientation.py` (poll_orientation endpoint forces a refresh, 404s on unknown entry, 400s on missing entry_id). **Panel-tested** — `tests/panel/frame-manage.spec.js` (orientation lock staged locally and only applied on Save Changes; icons stay in a fixed position regardless of label length; Rediscover polls immediately without staging/saving; UI link icon matches the frame's type and IP; Keep Awake actual status displayed).
+- **Test status**: **Backend-tested** — `tests/python/setup/test_entities.py` (including `test_camera_image_falls_back_to_library_thumbnail`, which exercises the `last_thumbnail is None` path that reaches the `_get_manager` import -- confirmed to fail with the original `ImportError` before the fix; `test_info_box_switch_defaults_off_and_persists`, `test_info_box_placement_and_style_selects_persist`), `tests/python/library/test_library_http_frame_poll_orientation.py` (poll_orientation endpoint forces a refresh, 404s on unknown entry, 400s on missing entry_id). **Panel-tested** — `tests/panel/frame-manage.spec.js` (orientation lock staged locally and only applied on Save Changes; icons stay in a fixed position regardless of label length; Rediscover polls immediately without staging/saving; UI link icon matches the frame's type and IP; Keep Awake actual status displayed).
 
 ## 22. Render spec resolution (orientation lock + rotation + hanging edge)
 Central "how should this image be composed for this frame" resolution —
@@ -1444,6 +1458,9 @@ into the library first, reusing the existing image if already downloaded for tod
   4 visual styles — museum placard, translucent shadow box, solid light, solid
   dark — long title wrapping, empty metadata no-op, and Spectra 6 / Meural JPEG
   / Samsung PNG composition with rotation),
+  `tests/python/managers/test_skills.py` also asserts Image of the Day
+  feed metadata is persisted even when the skill overlay is off, so a
+  frame-level Info Box (KPF 45) can stamp it on the library send),
   `tests/panel/skills.spec.js` (widget modal conditional fields for all 8
   `image_feed` providers including NASA API key, Unsplash access key/query, and
   Metadata Info Box overlay toggle, 6 placements, and 4 styles),
@@ -2024,6 +2041,71 @@ When frame firmware owns its physical mounting rotation (e.g. `spectra-frames` /
 - **If it silently breaks**: Frames physically mounted rotated 180° (or 90°/270°) receive upside-down or double-flipped images even though `/api/info` reports `display.rotation_deg`, or HA's Configure dialog continues showing conflicting HA-only flip checkboxes for firmware-managed frames, or official Fraimic frames lose their existing flip/edge options.
 - **Test status**: **Backend-tested** — `tests/python/unit/test_device_rotation.py` (verifies `device_rotation_from_info` parsing/validation, `render_spec_for_entry` across all 4 rotations on portrait-native and landscape-native panels with both locked and auto orientation while ignoring HA-only flip flags, official Fraimic legacy fallback preservation, coordinator polling + `entry.data` persistence + accelerometer-less `device_orientation` derivation, config flow initial persistence, options flow hiding HA flip fields when firmware owns rotation vs keeping them for official Fraimic, and `/api/digital_frames/frames` exposing `device_rotation`).
 
+## 45. Per-frame Info Box (metadata placard on every send)
+Each frame has an **Info Box** setting, default **off**, with the same
+placement (6 corners/edges) and style (museum placard, shadow box, solid
+light, solid dark) options as the Image of the Day skill overlay. When on,
+every photo sent to that frame — library, scene, voice, direct upload,
+`send_image`, Meural album push, Resend — is composed with a placard
+showing the image title/name, the date it was created (painted or photo
+taken), and the artist/creator. Missing fields are omitted; the renderer
+never prints blanks or "Unknown".
+
+Settings live on the frame's Configure dialog (HA options flow, also
+embedded in the Digital Frames panel) and as device entities:
+`switch.<frame>_info_box`, `select.<frame>_info_box_placement`,
+`select.<frame>_info_box_style`. Existing Orientation unique ids are
+unchanged. Changing a setting applies to the **next** image sent.
+
+**Precedence** (effective overlay = frame ON **or** Image of the Day
+overlay ON):
+
+| Frame Info Box | IOTD skill overlay | IOTD send | Other sends |
+|---|---|---|---|
+| Off | Off | no box | no box |
+| Off | On | box, IOTD placement/style | no box |
+| On | Off | box, frame placement/style | box, frame placement/style |
+| On | On | box, **IOTD** placement/style | box, frame placement/style |
+
+When both are on, the IOTD job's option set wins for Image of the Day
+images; the frame option set is used for every other image. Wallpaper
+windowed sends (`dest_box`) and generated text/agenda/message renders skip
+the placard.
+
+Metadata sources, in order: persisted Image of the Day feed metadata
+(title, artist, date, source); otherwise EXIF `ImageDescription` /
+`DateTimeOriginal` / `Artist` (then Copyright); otherwise the library
+voice name or a humanized filename. Feed metadata is now recorded even
+when the IOTD skill overlay is off, so a frame with Info Box on can still
+label those images.
+
+- **Entry points**: `info_box.py` (`effective_overlay_source`,
+  `metadata_from_image_bytes`, `async_metadata_for_library_image`,
+  `compose_with_frame_info_box`, `async_maybe_encode_source_with_info_box`),
+  `image_overlay.py` (`compose_feed_image_with_overlay`),
+  `library.py` (`async_get_bin_for_send`), `skills.py`
+  (`async_render_for_entry`, `feed_metadata_for`,
+  `_async_fetch_image_feed_uncached`), `config_flow.py`,
+  `switch.py`, `select.py`, `http_api.py` (`DigitalFramesSendImageView`),
+  `__init__.py` (`_handle_send_image`), `last_sent.py` (`_encode_source`).
+- **If it silently breaks**: turning Info Box on does nothing, Image of
+  the Day overlay stops appearing when the skill has it on, a frame with
+  the box off starts stamping every photo, missing artist/date show as
+  "Unknown", or existing Orientation / sensor entity ids change.
+- **Test status**: **Backend-tested** —
+  `tests/python/unit/test_info_box.py` (full precedence matrix, default
+  off, EXIF / filename / voice-name / feed-metadata fallbacks, library
+  send on vs off, cache isolation, direct-upload encode, wallpaper skip),
+  `tests/python/unit/test_image_overlay.py` (manual crop still stamps the
+  placard), `tests/python/config_flow/test_config_flow_options.py`,
+  `tests/python/setup/test_entities.py`,
+  `tests/python/managers/test_skills.py` (IOTD metadata persisted with
+  overlay off). **Panel-tested** — `tests/panel/flow-renderer.spec.js`
+  (Configure form renders Info Box, Placement, and Style).
+  **Gap**: library-send panel thumbnails still use the clean library
+  image (`last_image_id`); the frame itself shows the placard. Direct
+  uploads and IOTD overlay sends keep an overlayed preview thumbnail.
+
 ---
 
 ## Coverage summary
@@ -2048,6 +2130,7 @@ When frame firmware owns its physical mounting rotation (e.g. `spectra-frames` /
 | — | Mobile-first panel shell & touch Frame Card Deck (KPF 42) | Done |
 | — | Persistent per-frame send & delivery history logs (KPF 43) | Done (backend; panel viewer gap) |
 | — | Firmware-owned display mounting rotation (KPF 44) | Done (backend + live firmware) |
+| — | Per-frame Info Box (KPF 45) | Done (backend + panel options form) |
 
 Phase 5b (plus KPF 18's widget scheduling) is scoped here but not yet
 implemented — see [TESTING_STRATEGY.md](../TESTING_STRATEGY.md) for the

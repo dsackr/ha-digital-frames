@@ -36,6 +36,10 @@ Frames must be awake to be discovered — tap the frame to wake it if needed.
 
 If auto-discovery doesn't find a frame, you can enter its IP address manually from the same dialog.
 
+## Info Box
+
+Each frame's **Configure** dialog (Settings → Devices & Services → Digital Frames → Configure, or the panel's frame Configure action) has **Info Box**, **Info Box Placement**, and **Info Box Style**. The same controls appear on the frame device as `switch.<name>_info_box`, `select.<name>_info_box_placement`, and `select.<name>_info_box_style`. Default is off. When on, photos sent to that frame get a placard with the image name, created/taken date, and artist when those are known. Image of the Day can still enable its own Info Box independently; if both are on, Image of the Day images use that job's placement and style.
+
 ## Requirements
 
 - Supported frames on the same WiFi network as Home Assistant (see below)

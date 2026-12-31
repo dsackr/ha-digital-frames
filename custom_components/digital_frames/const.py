@@ -123,7 +123,14 @@ MODE_ROTATION = "rotation"
 
 # HA platforms this integration provides
 # LIGHT is Meural-only (backlight); Fraimic e-ink entries no-op in light.py.
-PLATFORMS = [Platform.SENSOR, Platform.SELECT, Platform.CAMERA, Platform.LIGHT]
+# SWITCH is the per-frame Info Box toggle (KPF 45).
+PLATFORMS = [
+    Platform.SENSOR,
+    Platform.SELECT,
+    Platform.SWITCH,
+    Platform.CAMERA,
+    Platform.LIGHT,
+]
 
 # The "kind" marker (entry.data["kind"]) for the auto-created, device-less
 # config entry that hosts scene entities -- see scenes.py / scene.py for why
@@ -188,6 +195,16 @@ ORIENTATION_LANDSCAPE = "landscape"
 CONF_ORIENTATION_FOLLOW_DEVICE = "orientation_follow_device"
 CONF_ROTATE_PORTRAIT_180 = "rotate_portrait_180"
 CONF_ROTATE_LANDSCAPE_180 = "rotate_landscape_180"
+
+# Per-frame metadata Info Box (KPF 45). Same option set as the Image of the
+# Day skill overlay (overlay_enabled / overlay_position / overlay_style).
+# Default OFF so existing frames keep their current look. Effective overlay
+# for an Image of the Day send is frame ON OR skill ON; when both are on,
+# the skill's placement/style win for that IOTD image.
+CONF_INFO_BOX_ENABLED = "info_box_enabled"
+CONF_INFO_BOX_POSITION = "info_box_position"
+CONF_INFO_BOX_STYLE = "info_box_style"
+DEFAULT_INFO_BOX_ENABLED = False
 
 # Which edge of the panel points up when the frame is physically hung in its
 # non-native orientation (e.g. a portrait-native 13.3" hung landscape).

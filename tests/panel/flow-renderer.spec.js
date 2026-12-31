@@ -200,6 +200,9 @@ test.describe('Embedded flow renderer', () => {
       expect.objectContaining({ name: 'frame_always_on', type: 'boolean', value: false }),
       expect.objectContaining({ name: 'rotate_portrait_180', type: 'boolean', inputType: 'checkbox', value: false }),
       expect.objectContaining({ name: 'rotate_landscape_180', type: 'boolean', value: false }),
+      expect.objectContaining({ name: 'info_box_enabled', type: 'boolean', value: false }),
+      expect.objectContaining({ name: 'info_box_position', type: 'select', value: 'bottom_left' }),
+      expect.objectContaining({ name: 'info_box_style', type: 'select', value: 'museum_placard' }),
       expect.objectContaining({ name: 'scan_interval', type: 'integer', inputType: 'number', value: '300', min: '30' }),
       expect.objectContaining({ name: 'fast_poll_when_queued', type: 'boolean', value: false }),
       expect.objectContaining({ name: 'rotation_edge', type: 'select', value: 'left' }),
@@ -211,6 +214,8 @@ test.describe('Embedded flow renderer', () => {
       .toMatch(/Always on/);
     expect(state.fields.find((f) => f.name === 'rotate_portrait_180').label)
       .toBe('Flip Portrait Image');
+    expect(state.fields.find((f) => f.name === 'info_box_enabled').label)
+      .toBe('Info Box');
 
     await setFlowField(page, 'scan_interval', '120');
     await setFlowField(page, 'rotation_edge', 'right');
@@ -226,6 +231,9 @@ test.describe('Embedded flow renderer', () => {
       rotation_edge: 'right',
       rotate_portrait_180: true,
       rotate_landscape_180: false,
+      info_box_enabled: false,
+      info_box_position: 'bottom_left',
+      info_box_style: 'museum_placard',
     });
   });
 });

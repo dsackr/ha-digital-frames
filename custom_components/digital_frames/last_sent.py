@@ -277,6 +277,13 @@ async def _encode_source(hass, coordinator, source: bytes) -> tuple[bytes, bytes
         codec_id = panel_codec_for_entry(entry).id
     except ValueError:
         codec_id = None
+    from .info_box import async_maybe_encode_source_with_info_box  # noqa: PLC0415
+
+    overlaid = await async_maybe_encode_source_with_info_box(
+        hass, entry, source, spec, codec_id
+    )
+    if overlaid is not None:
+        return overlaid
     return await hass.async_add_executor_job(
         encode_for_panel_with_preview,
         source,

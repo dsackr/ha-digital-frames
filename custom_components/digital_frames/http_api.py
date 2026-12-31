@@ -397,15 +397,29 @@ class DigitalFramesSendImageView(HomeAssistantView):
             codec_id = None
 
         try:
-            bin_bytes, preview_bytes = await hass.async_add_executor_job(
-                encode_for_panel_with_preview,
+            from .info_box import async_maybe_encode_source_with_info_box  # noqa: PLC0415
+
+            filename = getattr(image_field, "filename", None)
+            overlaid = await async_maybe_encode_source_with_info_box(
+                hass,
+                entry,
                 raw_bytes,
-                spec.width,
-                spec.height,
-                spec.rotation,
-                spec.locked,
+                spec,
                 codec_id,
+                filename=filename,
             )
+            if overlaid is not None:
+                bin_bytes, preview_bytes = overlaid
+            else:
+                bin_bytes, preview_bytes = await hass.async_add_executor_job(
+                    encode_for_panel_with_preview,
+                    raw_bytes,
+                    spec.width,
+                    spec.height,
+                    spec.rotation,
+                    spec.locked,
+                    codec_id,
+                )
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("Image conversion failed for %s: %s", coordinator.host, err)
             return self.json_message(
